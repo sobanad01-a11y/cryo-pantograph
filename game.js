@@ -23,15 +23,15 @@
     strayHitPenalty: 10,
     perfectStabilityBonus: 2,
     fracture: {
-      warningSec: 1.8,      // clear amber telegraph before hazard activates
-      activeSec: 1.6,       // dangerous active window
-      cooldownSec: 3.4,     // calm safe recovery window
-      hitRadiusScale: 0.85, // forgiving collision radius
-      stabilityPenalty: 18, // penalty on entering an active fracture
-      hitCooldownSec: 0.75, // fair grace window preventing multi-frame drain
+      warningSec: 2.2,      // generous amber telegraph before hazard activates
+      activeSec: 1.3,       // concise, fair dangerous active window
+      cooldownSec: 4.0,     // long safe recovery window
+      hitRadiusScale: 0.78, // forgiving collision radius
+      stabilityPenalty: 15, // fair penalty on entering an active fracture
+      hitCooldownSec: 0.9,  // grace window preventing multi-frame drain
     },
     input: {
-      steerSpeed: 310,
+      steerSpeed: 345,
       scaleMin: 0.75,
       scaleMax: 1.25,
       scaleSpeed: 0.72,
@@ -41,9 +41,9 @@
       manualReturnSec: 2.4,
     },
     trace: {
-      segmentTolerancePx: 38,   // forgiving lateral distance along giant wall path
-      waypointTolerancePx: 42,  // snap radius around each target waypoint
-      completeProgress: 0.92,   // auto-finish segment once >= 92% traced on path
+      segmentTolerancePx: 42,   // forgiving lateral distance along giant wall path
+      waypointTolerancePx: 46,  // generous snap radius around each target waypoint
+      completeProgress: 0.9,    // auto-finish segment once >= 90% traced on path
       previewSegments: 2,       // upcoming segments previewed clearly in gold
       segmentBonusScore: 50,
     },
@@ -2843,7 +2843,7 @@
 
     _updateFractureZones(dt) {
       const fcfg = CONFIG.fracture;
-      const fracturesInactive = Boolean(this.tutorialRoom && this.tutorialRoom.active);
+      const fracturesInactive = Boolean(this.tutorialRoom && this.tutorialRoom.active && !this.tutorialRoom.completed);
       if (fracturesInactive || this.state !== GAME_STATES.PLAYING) {
         for (const z of this.fractureZones) {
           z.state = 'COOLDOWN';
@@ -3115,7 +3115,7 @@
 
     _drawFrostFractureZones(ctx) {
       // Keep brittle frost fractures inactive during the initial tutorial room
-      const fracturesInactive = Boolean(this.tutorialRoom && this.tutorialRoom.active);
+      const fracturesInactive = Boolean(this.tutorialRoom && this.tutorialRoom.active && !this.tutorialRoom.completed);
       const stabFrac = Math.max(0, Math.min(1, this.stability / CONFIG.maxStability));
       const stressGlow = !fracturesInactive && stabFrac < 0.45 ? (1 - stabFrac / 0.45) * 0.14 : 0;
 
