@@ -180,11 +180,13 @@
       name: 'SPLIT MANIFOLD',
       splitLanes: true,
       dualTargetWindowSec: 22,
-      bpm: 102,
+      bpm: 108,
+      onTimeWindowSec: 0.095,
+      inputWindowSec: 0.19,
       nodeCount: 5,
       loops: 2,
       pattern: [0, 2, 4, null, 1, 3, null, 4],
-      hint: 'DUAL SPLIT LANES — COMPLETE BOTH TARGETS IN TIME',
+      hint: 'TIGHT WINDOW (±95ms) — SYNC WITH THE ACTIVE LANE PULSE',
       linkage: {
         defaultScale: 0.92,
         primaryLinkLen: 1.28,
@@ -4542,6 +4544,13 @@
       ctx.setLineDash([]);
 
       for (const lane of this.splitLanes) {
+        // Coordinated beat alternation: even beats highlight LANE A, odd beats highlight LANE B
+        const activeBeatIdx = Math.max(0, this.beatClock.lastBeatIndex);
+        const isCoordinatedTurn =
+          (lane.side === 'LEFT' && activeBeatIdx % 2 === 0) ||
+          (lane.side === 'RIGHT' && activeBeatIdx % 2 === 1);
+        const beatPulseRing = isCoordinatedTurn ? this.beatClock.getPulseStrength() : 0;
+
         // Lane boundary ring & label
         const hazardColor =
           lane.hazard.state === 'ACTIVE'
@@ -4550,20 +4559,30 @@
               ? CONFIG.colors.gold
               : lane.color;
 
+        if (beatPulseRing > 0.05) {
+          ctx.strokeStyle = lane.color;
+          ctx.globalAlpha = beatPulseRing * 0.65;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.arc(lane.centerX, lane.centerY, lane.vaultR + (1 - beatPulseRing) * 16, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
+
         ctx.strokeStyle = hazardColor;
-        ctx.globalAlpha = lane.hazard.state === 'ACTIVE' ? 0.55 : 0.26;
-        ctx.lineWidth = lane.hazard.state === 'ACTIVE' ? 2.5 : 1.6;
+        ctx.globalAlpha = lane.hazard.state === 'ACTIVE' ? 0.55 : isCoordinatedTurn ? 0.48 : 0.22;
+        ctx.lineWidth = lane.hazard.state === 'ACTIVE' || isCoordinatedTurn ? 2.5 : 1.5;
         ctx.beginPath();
         ctx.arc(lane.centerX, lane.centerY, lane.vaultR, 0, Math.PI * 2);
         ctx.stroke();
         ctx.globalAlpha = 1;
 
-        ctx.fillStyle = hazardColor;
+        ctx.fillStyle = isCoordinatedTurn ? CONFIG.colors.text : hazardColor;
         ctx.font = `700 9px ${this.monoFont}`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(
-          `${lane.label} • ${lane.hazard.state}`,
+          `${isCoordinatedTurn ? '▶ ' : ''}${lane.label} • ${lane.hazard.state}`,
           lane.centerX,
           lane.centerY - lane.vaultR - 14,
         );
