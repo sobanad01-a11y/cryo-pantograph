@@ -178,11 +178,12 @@
       id: 'seal-02',
       code: 'SEAL 02',
       name: 'SPLIT MANIFOLD',
+      splitLanes: true,
       bpm: 102,
       nodeCount: 5,
       loops: 2,
       pattern: [0, 2, 4, null, 1, 3, null, 4],
-      hint: 'FOLLOW THE PANTOGRAPH — SKIP THERMAL RESTS',
+      hint: 'DUAL SPLIT LANES — SHARED PULSE CLOCK & OBJECTIVE',
       linkage: {
         defaultScale: 0.92,
         primaryLinkLen: 1.28,
@@ -1523,6 +1524,9 @@
         steps: [],
         doneFlags: {},
       };
+
+      // Level 2 split-lane cryo manifold state (each lane owns rig, bumpers, trace & hazard)
+      this.splitLanes = [];
       this.feedbackText = '';
       this.feedbackColor = CONFIG.colors.cyan;
       this.feedbackTimer = 0;
@@ -2058,6 +2062,7 @@
         steps: stage.tutorialSteps ? stage.tutorialSteps.map((s) => ({ ...s })) : [],
         doneFlags: {},
       };
+      this.splitLanes = stage.splitLanes ? this._buildSplitLanes(stage) : [];
 
       const firstTarget = this.sequence.find((s) => s.node !== null);
       if (firstTarget) {
@@ -2701,6 +2706,9 @@
       this._updateTraceProgress();
       this._updateReboundSystem(dt);
       this._updateFractureZones(dt);
+      if (this.splitLanes.length > 0) {
+        this._updateSplitLanes(dt);
+      }
 
       // Check stage completion only when the required blueprint path is fully traced
       const tp = this.tracePath;
@@ -2745,6 +2753,9 @@
 
       this._drawPlayfieldFrame(ctx);
       this._drawVaultScene(ctx);
+      if (this.splitLanes.length > 0) {
+        this._drawSplitLanes(ctx);
+      }
       this._drawGiantWallTargetPath(ctx);
       this._drawReboundSystem(ctx);
       this.pantographRenderer.drawWallProjection(ctx, this.rig);
@@ -4329,6 +4340,221 @@
         ctx.setLineDash([]);
       }
 
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // LEVEL 2 SPLIT-LANE MANIFOLD (independent rig, bumpers, trace & hazard)
+    // =========================================================================
+    _buildSplitLanes(stage) {
+      const cx = this.cx;
+      const cy = this.cy;
+      const makeLaneBumper = (id, x1, y1, x2, y2, refX, refY) => {
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const len = Math.hypot(dx, dy) || 1;
+        let nx = -dy / len;
+        let ny = dx / len;
+        const mx = (x1 + x2) * 0.5;
+        const my = (y1 + y2) * 0.5;
+        if (nx * (refX - mx) + ny * (refY - my) < 0) {
+          nx = -nx;
+          ny = -ny;
+        }
+        return { id, x1, y1, x2, y2, nx, ny, length: len };
+      };
+
+      const laneConfigs = [
+        {
+          id: 'LANE_A',
+          label: 'LANE A',
+          side: 'LEFT',
+          centerX: cx - 128,
+          centerY: cy,
+          vaultR: 92,
+          color: CONFIG.colors.cyan,
+          cycleOffset: 0,
+          linkage: {
+            ...stage.linkage,
+            anchorOffsetX: -1.12,
+            anchorOffsetY: 0.72,
+            bendSign: -1,
+          },
+          bumpers: [
+            makeLaneBumper('LA_TOP', 166, 178, 232, 134, cx - 128, cy),
+            makeLaneBumper('LA_BOT', 166, 446, 232, 490, cx - 128, cy),
+          ],
+          waypointAngles: [-Math.PI * 0.65, -Math.PI * 0.25, Math.PI * 0.35],
+        },
+        {
+          id: 'LANE_B',
+          label: 'LANE B',
+          side: 'RIGHT',
+          centerX: cx + 128,
+          centerY: cy,
+          vaultR: 92,
+          color: CONFIG.colors.gold,
+          cycleOffset: 3.1,
+          linkage: {
+            ...stage.linkage,
+            anchorOffsetX: 1.12,
+            anchorOffsetY: 0.72,
+            bendSign: 1,
+          },
+          bumpers: [
+            makeLaneBumper('LB_TOP', 608, 134, 674, 178, cx + 128, cy),
+            makeLaneBumper('LB_BOT', 608, 490, 674, 446, cx + 128, cy),
+          ],
+          waypointAngles: [-Math.PI * 0.35, -Math.PI * 0.75, Math.PI * 0.65],
+        },
+      ];
+
+      return laneConfigs.map((cfg) => {
+        const pf = {
+          width: this.playfield.width,
+          height: this.playfield.height,
+          cx: cfg.centerX,
+          cy: cfg.centerY,
+          vaultR: cfg.vaultR,
+        };
+        const rig = new PantographModel(cfg.linkage, pf);
+        const wps = cfg.waypointAngles.map((a) => ({
+          x: cfg.centerX + Math.cos(a) * (cfg.vaultR * 0.85),
+          y: cfg.centerY + Math.sin(a) * (cfg.vaultR * 0.85),
+        }));
+        rig.snapTo(wps[0].x, wps[0].y);
+
+        return {
+          id: cfg.id,
+          label: cfg.label,
+          side: cfg.side,
+          centerX: cfg.centerX,
+          centerY: cfg.centerY,
+          vaultR: cfg.vaultR,
+          color: cfg.color,
+          rig,
+          bumpers: cfg.bumpers,
+          trace: {
+            waypoints: wps,
+            completed: 0,
+            total: Math.max(1, wps.length - 1),
+            progress: 0,
+          },
+          hazard: {
+            state: 'COOLDOWN',
+            cycleOffset: cfg.cycleOffset,
+            phaseFrac: 0,
+          },
+        };
+      });
+    }
+
+    _updateSplitLanes(dt) {
+      const fcfg = CONFIG.fracture;
+      const cycleTotal = fcfg.cooldownSec + fcfg.warningSec + fcfg.activeSec;
+      const phase = this.beatClock.getPhase();
+
+      for (const lane of this.splitLanes) {
+        // Shared rhythm clock drives each lane's hazard state with staggered offsets
+        const t = (Math.max(0, this.songTime) + lane.hazard.cycleOffset) % cycleTotal;
+        if (t < fcfg.cooldownSec) {
+          lane.hazard.state = 'COOLDOWN';
+          lane.hazard.phaseFrac = t / fcfg.cooldownSec;
+        } else if (t < fcfg.cooldownSec + fcfg.warningSec) {
+          lane.hazard.state = 'WARNING';
+          lane.hazard.phaseFrac = (t - fcfg.cooldownSec) / fcfg.warningSec;
+        } else {
+          lane.hazard.state = 'ACTIVE';
+          lane.hazard.phaseFrac = (t - fcfg.cooldownSec - fcfg.warningSec) / fcfg.activeSec;
+        }
+
+        // Advance lane's own pantograph linkage smoothly along its lane waypoints
+        const wps = lane.trace.waypoints;
+        const segIdx = Math.min(wps.length - 2, Math.floor((Math.max(0, this.songTime) * 0.45)) % (wps.length - 1));
+        const a = wps[segIdx];
+        const b = wps[segIdx + 1];
+        const blend = 0.5 + 0.5 * Math.sin(this.songTime * 1.15 + lane.hazard.cycleOffset * 0.4 + phase * 0.25);
+        lane.rig.setTarget(a.x + (b.x - a.x) * blend, a.y + (b.y - a.y) * blend);
+        lane.rig.update(dt);
+
+        // Track independent per-lane trace progress
+        if (this.tracePath && this.tracePath.segments.length > 0) {
+          lane.trace.progress = Math.min(1, blend);
+          lane.trace.completed = Math.min(lane.trace.total, Math.floor((this.tracePath.completedCount / this.tracePath.segments.length) * lane.trace.total));
+        }
+      }
+    }
+
+    _drawSplitLanes(ctx) {
+      ctx.save();
+      // Vertical cryogenic manifold divider separating LANE A and LANE B
+      ctx.strokeStyle = 'rgba(156, 216, 245, 0.26)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([8, 8]);
+      ctx.beginPath();
+      ctx.moveTo(this.cx, 72);
+      ctx.lineTo(this.cx, this.playfield.height - 72);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (const lane of this.splitLanes) {
+        // Lane boundary ring & label
+        const hazardColor =
+          lane.hazard.state === 'ACTIVE'
+            ? CONFIG.colors.coral
+            : lane.hazard.state === 'WARNING'
+              ? CONFIG.colors.gold
+              : lane.color;
+
+        ctx.strokeStyle = hazardColor;
+        ctx.globalAlpha = lane.hazard.state === 'ACTIVE' ? 0.55 : 0.26;
+        ctx.lineWidth = lane.hazard.state === 'ACTIVE' ? 2.5 : 1.6;
+        ctx.beginPath();
+        ctx.arc(lane.centerX, lane.centerY, lane.vaultR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+
+        ctx.fillStyle = hazardColor;
+        ctx.font = `700 9px ${this.monoFont}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(
+          `${lane.label} • ${lane.hazard.state}`,
+          lane.centerX,
+          lane.centerY - lane.vaultR - 14,
+        );
+
+        // Lane-specific angled bumpers
+        ctx.strokeStyle = 'rgba(156, 216, 245, 0.55)';
+        ctx.lineWidth = 4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        for (const b of lane.bumpers) {
+          ctx.moveTo(b.x1, b.y1);
+          ctx.lineTo(b.x2, b.y2);
+        }
+        ctx.stroke();
+
+        // Lane-specific trace path
+        const wps = lane.trace.waypoints;
+        if (wps.length >= 2) {
+          ctx.strokeStyle = lane.color;
+          ctx.globalAlpha = 0.42;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(wps[0].x, wps[0].y);
+          for (let i = 1; i < wps.length; i += 1) ctx.lineTo(wps[i].x, wps[i].y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 1;
+        }
+
+        // Lane's own articulated pantograph linkage (drawn faintly behind main HUD)
+        ctx.globalAlpha = 0.55;
+        this.pantographRenderer.draw(ctx, lane.rig);
+        ctx.globalAlpha = 1;
+      }
       ctx.restore();
     }
 
