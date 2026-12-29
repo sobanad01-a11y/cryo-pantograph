@@ -2046,10 +2046,26 @@
       this.stageElapsedSec = 0;
       this._stageScoreAwarded = false;
       this.lastResultSummary = null;
+      this.feedbackText = '';
       this.feedbackTimer = 0;
+      this.blockedHintText = '';
       this.beatPulse = 0;
       this.pulseCooldown = 0;
       this.blockedHintTimer = 0;
+      this.shakeTime = 0;
+      this.shakeIntensity = 0;
+      this.shakeOffsetX = 0;
+      this.shakeOffsetY = 0;
+      this.dialRotation = 0;
+      this.particles.sparks = [];
+      this.particles.rings = [];
+      if (Array.isArray(this.fractureZones)) {
+        for (const z of this.fractureZones) {
+          z.state = 'COOLDOWN';
+          z.phaseFrac = 0;
+          z.hitCooldown = 0;
+        }
+      }
       this._clearHeldInputs();
       this.manualSteerActive = false;
       this.manualIdleTimer = 0;
