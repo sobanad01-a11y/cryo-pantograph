@@ -70,13 +70,14 @@
   const DEFAULT_LINKAGE_CONFIG = Object.freeze({
     anchorOffsetX: -1.18,
     anchorOffsetY: 0.62,
-    primaryLinkLen: 1.24,
-    secondaryLinkLen: 1.24,
+    primaryLinkLen: 1.28,
+    secondaryLinkLen: 1.28,
     bendSign: -1,
-    carriageOffsetX: -0.16,
-    carriageOffsetY: -0.22,
-    primaryMidRatio: 0.52,
-    auxLinkRatio: 0.42,
+    magnificationBase: 2.0, // physical M = scaleRatio * magnificationBase (1.0 -> classic 2.0× midpoint pantograph)
+    minMagnification: 1.25, // hard stability floor (subdivision f <= 0.80)
+    maxMagnification: 4.0,  // hard stability ceiling (subdivision f >= 0.25)
+    maxReachFactor: 0.96,   // keeps elbow away from straight-line singularity
+    minReachClearance: 32,  // keeps elbow away from folded-back singularity
     minScale: CONFIG.input.scaleMin,
     maxScale: CONFIG.input.scaleMax,
     defaultScale: 1.0,
@@ -84,7 +85,6 @@
     followSpeed: 15,
     scaleLerpSpeed: 12,
     maxWorkspaceRadius: 1.15,
-    wallProjectionScale: 1.38,
     miniPanel: Object.freeze({
       x: 34,
       y: 458,
@@ -110,9 +110,9 @@
       hint: 'LIT RINGS = STRIKE ON BEAT  •  HOLLOW STEPS = REST',
       linkage: {
         defaultScale: 1.0,
-        primaryLinkLen: 1.24,
-        secondaryLinkLen: 1.24,
-        auxLinkRatio: 0.42,
+        primaryLinkLen: 1.28,
+        secondaryLinkLen: 1.28,
+        magnificationBase: 2.0,
         scalePresets: [0.8, 1.0, 1.2],
       },
     },
@@ -127,13 +127,10 @@
       hint: 'FOLLOW THE PANTOGRAPH — SKIP THERMAL RESTS',
       linkage: {
         defaultScale: 0.92,
-        primaryLinkLen: 1.22,
-        secondaryLinkLen: 1.22,
-        carriageOffsetX: -0.18,
-        carriageOffsetY: -0.24,
-        auxLinkRatio: 0.38,
+        primaryLinkLen: 1.28,
+        secondaryLinkLen: 1.28,
+        magnificationBase: 2.1,
         scalePresets: [0.78, 0.95, 1.15],
-        wallProjectionScale: 1.44,
       },
     },
     {
@@ -147,15 +144,12 @@
       hint: 'KEEP PHASE ALIGNED THROUGH THE FULL SEQUENCE',
       linkage: {
         defaultScale: 1.08,
-        primaryLinkLen: 1.3,
-        secondaryLinkLen: 1.28,
-        carriageOffsetX: -0.15,
-        carriageOffsetY: -0.2,
-        auxLinkRatio: 0.46,
+        primaryLinkLen: 1.32,
+        secondaryLinkLen: 1.32,
+        magnificationBase: 2.2,
         minScale: 0.8,
         maxScale: 1.3,
         scalePresets: [0.85, 1.05, 1.25],
-        wallProjectionScale: 1.52,
       },
     },
   ];
@@ -432,7 +426,8 @@
 
       // Derived kinematic model state (updated exclusively by _solveKinematics)
       this.anchor = { x: 0, y: 0 };
-      this.secondaryAnchor = { x: 0, y: 0 };
+      this.inputPoint = { x: 0, y: 0 }; // true pantograph input pin I = A + (1/M)*(O - A)
+      this.outputPoint = { x: 0, y: 0 }; // true scaled giant-wall output point O = A + M*(I - A)
       this.joints = {};
       this.arms = [];
       this.miniatureTracePoint = {
@@ -445,9 +440,23 @@
       this.projectedWallPoint = {
         x: 0,
         y: 0,
-        side: 'LEFT',
+        side: 'RIGHT',
         wallX: 0,
+        rawX: 0,
+        rawY: 0,
         reach: 0,
+        withinPlayfield: true,
+      };
+      this.transformDiagnostics = {
+        magnification: 2.0,
+        subdivisionRatio: 0.5,
+        actualRatio: 2.0,
+        ratioError: 0,
+        collinearError: 0,
+        parallelogramError: 0,
+        isStable: true,
+        isClamped: false,
+        clampedReason: null,
       };
       this.reach = 0;
       this.minReach = 0;
@@ -463,20 +472,64 @@
       this._solveKinematics();
     }
 
+    _finiteOr(val, fallback) {
+      return Number.isFinite(val) ? val : fallback;
+    }
+
     _mergeConfig(stageLinkage) {
       const overrides = stageLinkage && typeof stageLinkage === 'object' ? stageLinkage : {};
       const miniPanel = {
         ...DEFAULT_LINKAGE_CONFIG.miniPanel,
         ...(overrides.miniPanel && typeof overrides.miniPanel === 'object' ? overrides.miniPanel : {}),
       };
-      const presets = Array.isArray(overrides.scalePresets) && overrides.scalePresets.length > 0
-        ? [...overrides.scalePresets]
-        : [...DEFAULT_LINKAGE_CONFIG.scalePresets];
+      const rawPresets = Array.isArray(overrides.scalePresets) && overrides.scalePresets.length > 0
+        ? overrides.scalePresets
+        : DEFAULT_LINKAGE_CONFIG.scalePresets;
+
+      const minMagnification = Math.max(1.2, this._finiteOr(overrides.minMagnification, DEFAULT_LINKAGE_CONFIG.minMagnification));
+      const maxMagnification = Math.max(
+        minMagnification + 0.1,
+        Math.min(5.0, this._finiteOr(overrides.maxMagnification, DEFAULT_LINKAGE_CONFIG.maxMagnification)),
+      );
+      const magnificationBase = Math.max(
+        1.25,
+        Math.min(3.5, this._finiteOr(overrides.magnificationBase, DEFAULT_LINKAGE_CONFIG.magnificationBase)),
+      );
+
+      // Ensure scale bounds produce physically stable magnification M in [minMagnification, maxMagnification]
+      const rawMinScale = Math.max(0.4, this._finiteOr(overrides.minScale, DEFAULT_LINKAGE_CONFIG.minScale));
+      const rawMaxScale = Math.max(rawMinScale + 0.05, this._finiteOr(overrides.maxScale, DEFAULT_LINKAGE_CONFIG.maxScale));
+      const minScale = Math.max(rawMinScale, minMagnification / magnificationBase);
+      const maxScale = Math.max(minScale, Math.min(rawMaxScale, maxMagnification / magnificationBase));
+
+      const primaryLinkLen = Math.max(0.8, this._finiteOr(overrides.primaryLinkLen, DEFAULT_LINKAGE_CONFIG.primaryLinkLen));
+      const secondaryLinkLen = Math.max(0.8, this._finiteOr(overrides.secondaryLinkLen, DEFAULT_LINKAGE_CONFIG.secondaryLinkLen));
+      const maxReachFactor = Math.max(0.8, Math.min(0.98, this._finiteOr(overrides.maxReachFactor, DEFAULT_LINKAGE_CONFIG.maxReachFactor)));
+      const minReachClearance = Math.max(16, this._finiteOr(overrides.minReachClearance, DEFAULT_LINKAGE_CONFIG.minReachClearance));
+      const bendSign = this._finiteOr(overrides.bendSign, DEFAULT_LINKAGE_CONFIG.bendSign) < 0 ? -1 : 1;
+
+      const presets = rawPresets
+        .filter((p) => Number.isFinite(p))
+        .map((p) => Math.max(minScale, Math.min(maxScale, Math.round(p * 100) / 100)));
 
       return {
         ...DEFAULT_LINKAGE_CONFIG,
         ...overrides,
-        scalePresets: presets,
+        primaryLinkLen,
+        secondaryLinkLen,
+        bendSign,
+        magnificationBase,
+        minMagnification,
+        maxMagnification,
+        maxReachFactor,
+        minReachClearance,
+        minScale: Math.round(minScale * 100) / 100,
+        maxScale: Math.round(maxScale * 100) / 100,
+        defaultScale: Math.max(
+          minScale,
+          Math.min(maxScale, this._finiteOr(overrides.defaultScale, DEFAULT_LINKAGE_CONFIG.defaultScale)),
+        ),
+        scalePresets: presets.length > 0 ? presets : [DEFAULT_LINKAGE_CONFIG.defaultScale],
         miniPanel,
       };
     }
@@ -497,10 +550,94 @@
     }
 
     _clampScale(ratio) {
+      const safe = Number.isFinite(ratio) ? ratio : this.config.defaultScale;
       return Math.max(
         this.config.minScale,
-        Math.min(this.config.maxScale, Math.round(ratio * 100) / 100),
+        Math.min(this.config.maxScale, Math.round(safe * 100) / 100),
       );
+    }
+
+    _computeMagnification(scaleRatio) {
+      const rawM = scaleRatio * this.config.magnificationBase;
+      const magnification = Math.max(
+        this.config.minMagnification,
+        Math.min(this.config.maxMagnification, rawM),
+      );
+      return {
+        magnification,
+        subdivisionRatio: 1 / magnification, // exact similar-triangle fraction f = 1/M
+      };
+    }
+
+    _getAnchorPos() {
+      return {
+        x: this.cx + this.vaultR * this.config.anchorOffsetX,
+        y: this.cy + this.vaultR * this.config.anchorOffsetY,
+      };
+    }
+
+    _getReachEnvelope() {
+      const cfg = this.config;
+      const l1 = this.vaultR * cfg.primaryLinkLen;
+      const l2 = this.vaultR * cfg.secondaryLinkLen;
+      const maxReach = (l1 + l2) * cfg.maxReachFactor;
+      const minReach = Math.max(44, Math.abs(l1 - l2) + cfg.minReachClearance);
+      return { l1, l2, minReach, maxReach };
+    }
+
+    /**
+     * Exact forward scale-driven pantograph transformation:
+     *   O = A + M * (I - A)
+     * where M = scaleRatio * magnificationBase.
+     */
+    inputToOutput(ix, iy, scaleRatio = this.scaleRatio) {
+      const anchor = this._getAnchorPos();
+      const { magnification } = this._computeMagnification(scaleRatio);
+      return {
+        x: anchor.x + magnification * (ix - anchor.x),
+        y: anchor.y + magnification * (iy - anchor.y),
+        magnification,
+      };
+    }
+
+    /**
+     * Exact inverse pantograph transformation:
+     *   I = A + (1 / M) * (O - A)
+     */
+    outputToInput(ox, oy, scaleRatio = this.scaleRatio) {
+      const anchor = this._getAnchorPos();
+      const { magnification, subdivisionRatio } = this._computeMagnification(scaleRatio);
+      return {
+        x: anchor.x + subdivisionRatio * (ox - anchor.x),
+        y: anchor.y + subdivisionRatio * (oy - anchor.y),
+        magnification,
+      };
+    }
+
+    /**
+     * Drives the pantograph directly from the miniature input tracing point I.
+     * Transforms I -> O = A + M * (I - A) and clamps safely to prevent unstable reach.
+     */
+    setInputPoint(ix, iy) {
+      if (!Number.isFinite(ix) || !Number.isFinite(iy)) return null;
+      const out = this.inputToOutput(ix, iy, this.targetScaleRatio);
+      const clamped = this.clampTarget(out.x, out.y);
+      this.setTarget(clamped.x, clamped.y);
+      return {
+        input: this.outputToInput(clamped.x, clamped.y, this.targetScaleRatio),
+        output: clamped,
+      };
+    }
+
+    snapInputTo(ix, iy) {
+      if (!Number.isFinite(ix) || !Number.isFinite(iy)) return null;
+      const out = this.inputToOutput(ix, iy, this.scaleRatio);
+      const clamped = this.clampTarget(out.x, out.y);
+      this.snapTo(clamped.x, clamped.y);
+      return {
+        input: this.outputToInput(clamped.x, clamped.y, this.scaleRatio),
+        output: clamped,
+      };
     }
 
     setScaleRatio(ratio) {
@@ -527,57 +664,67 @@
     }
 
     clampTarget(x, y) {
+      const safeX = Number.isFinite(x) ? x : this.cx;
+      const safeY = Number.isFinite(y) ? y : this.cy;
       const cfg = this.config;
-      const dx = x - this.cx;
-      const dy = y - this.cy;
+      const dx = safeX - this.cx;
+      const dy = safeY - this.cy;
       const maxVaultDist = this.vaultR * cfg.maxWorkspaceRadius;
-      let cx = x;
-      let cy = y;
+      let cx = safeX;
+      let cy = safeY;
       const dist = Math.hypot(dx, dy);
       let clamped = false;
+      let clampedReason = null;
+
       if (dist > maxVaultDist) {
         cx = this.cx + (dx / dist) * maxVaultDist;
         cy = this.cy + (dy / dist) * maxVaultDist;
         clamped = true;
+        clampedReason = 'WORKSPACE';
       }
 
-      const anchorX = this.cx + this.vaultR * cfg.anchorOffsetX;
-      const anchorY = this.cy + this.vaultR * cfg.anchorOffsetY;
-      const reachFactor = Math.max(0.95, 1 + (this.targetScaleRatio - 1) * 0.35);
-      const l1 = this.vaultR * cfg.primaryLinkLen * reachFactor;
-      const l2 = this.vaultR * cfg.secondaryLinkLen * reachFactor;
-      const maxReach = l1 + l2 - 12;
-      const minReach = Math.abs(l1 - l2) + 40;
-
-      const ax = cx - anchorX;
-      const ay = cy - anchorY;
-      const ad = Math.hypot(ax, ay) || 1;
-      if (ad > maxReach) {
-        cx = anchorX + (ax / ad) * maxReach;
-        cy = anchorY + (ay / ad) * maxReach;
+      const anchor = this._getAnchorPos();
+      const { minReach, maxReach } = this._getReachEnvelope();
+      const ax = cx - anchor.x;
+      const ay = cy - anchor.y;
+      const ad = Math.hypot(ax, ay);
+      if (ad < 1e-6) {
+        cx = anchor.x + minReach;
+        cy = anchor.y;
         clamped = true;
+        clampedReason = 'MIN_REACH';
+      } else if (ad > maxReach) {
+        cx = anchor.x + (ax / ad) * maxReach;
+        cy = anchor.y + (ay / ad) * maxReach;
+        clamped = true;
+        clampedReason = 'MAX_REACH';
       } else if (ad < minReach) {
-        cx = anchorX + (ax / ad) * minReach;
-        cy = anchorY + (ay / ad) * minReach;
+        cx = anchor.x + (ax / ad) * minReach;
+        cy = anchor.y + (ay / ad) * minReach;
         clamped = true;
+        clampedReason = 'MIN_REACH';
       }
-      return { x: cx, y: cy, clamped };
+      return { x: cx, y: cy, clamped, clampedReason };
     }
 
     snapTo(x, y) {
-      this.tipX = x;
-      this.tipY = y;
-      this.targetX = x;
-      this.targetY = y;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const safe = this.clampTarget(x, y);
+      this.tipX = safe.x;
+      this.tipY = safe.y;
+      this.targetX = safe.x;
+      this.targetY = safe.y;
       this.initialized = true;
       this._solveKinematics();
     }
 
     setTarget(x, y) {
-      this.targetX = x;
-      this.targetY = y;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const safe = this.clampTarget(x, y);
+      this.targetX = safe.x;
+      this.targetY = safe.y;
       if (!this.initialized) {
-        this.snapTo(x, y);
+        this.snapTo(safe.x, safe.y);
       }
     }
 
@@ -587,17 +734,18 @@
     }
 
     update(dt) {
-      const follow = 1 - Math.exp(-this.config.followSpeed * dt);
+      const safeDt = Number.isFinite(dt) ? Math.max(0, dt) : 0;
+      const follow = 1 - Math.exp(-this.config.followSpeed * safeDt);
       this.tipX += (this.targetX - this.tipX) * follow;
       this.tipY += (this.targetY - this.tipY) * follow;
 
-      const scaleFollow = 1 - Math.exp(-this.config.scaleLerpSpeed * dt);
+      const scaleFollow = 1 - Math.exp(-this.config.scaleLerpSpeed * safeDt);
       this.scaleRatio += (this.targetScaleRatio - this.scaleRatio) * scaleFollow;
-      this.pulseFlash = Math.max(0, this.pulseFlash - dt * 3.8);
+      this.pulseFlash = Math.max(0, this.pulseFlash - safeDt * 3.8);
 
       this._solveKinematics();
 
-      this._traceAccum += dt;
+      this._traceAccum += safeDt;
       if (this._traceAccum >= 0.04) {
         this._traceAccum = 0;
         this.tracingHistory.push({
@@ -617,66 +765,119 @@
       }
     }
 
-    _solveElbow(ox, oy, tx, ty, l1, l2, bendSign) {
+    _solveElbow(ox, oy, tx, ty, l1, l2, bendSign, minReach, maxReach) {
       const dx = tx - ox;
       const dy = ty - oy;
       const rawDist = Math.hypot(dx, dy);
-      const maxReach = l1 + l2 - 4;
-      const minReach = Math.abs(l1 - l2) + 4;
-      const d = Math.max(minReach, Math.min(maxReach, rawDist || 1));
+      const safeDist = Math.max(minReach, Math.min(maxReach, rawDist || minReach));
       const baseAngle = Math.atan2(dy, dx);
-      const cosA = (l1 * l1 + d * d - l2 * l2) / (2 * l1 * d);
-      const clampedCos = Math.max(-1, Math.min(1, cosA));
+      const cosA = (l1 * l1 + safeDist * safeDist - l2 * l2) / (2 * l1 * safeDist);
+      // Clamp away from exact ±1 singularity so Math.acos remains numerically stable
+      const clampedCos = Math.max(-0.9999, Math.min(0.9999, cosA));
       const angle = baseAngle + bendSign * Math.acos(clampedCos);
+
+      // Reconstruct exact endpoint consistent with safeDist if clamped
+      const outX = ox + Math.cos(baseAngle) * safeDist;
+      const outY = oy + Math.sin(baseAngle) * safeDist;
       return {
         elbow: {
           x: ox + Math.cos(angle) * l1,
           y: oy + Math.sin(angle) * l1,
         },
+        output: { x: outX, y: outY },
         reach: rawDist,
+        safeDist,
         minReach,
         maxReach,
         isClamped: rawDist > maxReach || rawDist < minReach,
+        clampedReason: rawDist > maxReach ? 'MAX_REACH' : rawDist < minReach ? 'MIN_REACH' : null,
       };
     }
 
     _solveKinematics() {
       const cfg = this.config;
-      const sr = this.scaleRatio;
-      const reachFactor = Math.max(0.95, 1 + (sr - 1) * 0.35);
+      const anchor = this._getAnchorPos();
+      const { l1, l2, minReach, maxReach } = this._getReachEnvelope();
+      const { magnification, subdivisionRatio: f } = this._computeMagnification(this.scaleRatio);
 
-      const anchorX = this.cx + this.vaultR * cfg.anchorOffsetX;
-      const anchorY = this.cy + this.vaultR * cfg.anchorOffsetY;
-      const l1 = this.vaultR * cfg.primaryLinkLen * reachFactor;
-      const l2 = this.vaultR * cfg.secondaryLinkLen * reachFactor;
+      // Solve primary two-link arm A -> E -> O safely inside stable reach envelope
+      const ik = this._solveElbow(
+        anchor.x,
+        anchor.y,
+        this.tipX,
+        this.tipY,
+        l1,
+        l2,
+        cfg.bendSign,
+        minReach,
+        maxReach,
+      );
+      const E = ik.elbow;
+      const O = ik.output;
 
-      const ik = this._solveElbow(anchorX, anchorY, this.tipX, this.tipY, l1, l2, cfg.bendSign);
-      const elbow = ik.elbow;
+      // Exact classical similar-triangle pantograph parallelogram (M, E, N, I):
+      //   M = A + f * (E - A)
+      //   N = E + f * (O - E)
+      //   I = M + f * (O - E) === A + f * (O - A)
+      // Guarantees collinearity (A, I, O) and exact ratio ||O - A|| / ||I - A|| === M.
+      const M = {
+        x: anchor.x + f * (E.x - anchor.x),
+        y: anchor.y + f * (E.y - anchor.y),
+      };
+      const N = {
+        x: E.x + f * (O.x - E.x),
+        y: E.y + f * (O.y - E.y),
+      };
+      const I = {
+        x: M.x + f * (O.x - E.x),
+        y: M.y + f * (O.y - E.y),
+      };
 
-      const offsetX = anchorX + this.vaultR * (cfg.carriageOffsetX * sr);
-      const offsetY = anchorY + this.vaultR * (cfg.carriageOffsetY * sr);
+      // Verify mathematical invariants live (ratio, collinearity, parallelogram rigidity)
+      const vIAx = I.x - anchor.x;
+      const vIAy = I.y - anchor.y;
+      const vOAx = O.x - anchor.x;
+      const vOAy = O.y - anchor.y;
+      const lenIA = Math.hypot(vIAx, vIAy);
+      const lenOA = Math.hypot(vOAx, vOAy);
+      const actualRatio = lenIA > 1e-6 ? lenOA / lenIA : magnification;
+      const ratioError = Math.abs(actualRatio - magnification);
+      const cross = Math.abs(vIAx * vOAy - vIAy * vOAx);
+      const collinearError = lenIA * lenOA > 1e-6 ? cross / (lenIA * lenOA) : 0;
 
-      const midPrimaryX = anchorX + (elbow.x - anchorX) * cfg.primaryMidRatio;
-      const midPrimaryY = anchorY + (elbow.y - anchorY) * cfg.primaryMidRatio;
+      const dMI = Math.hypot(I.x - M.x, I.y - M.y);
+      const dEN = Math.hypot(N.x - E.x, N.y - E.y);
+      const dME = Math.hypot(E.x - M.x, E.y - M.y);
+      const dIN = Math.hypot(N.x - I.x, N.y - I.y);
+      const parallelogramError = Math.max(Math.abs(dMI - dEN), Math.abs(dME - dIN));
 
-      const auxBlend = Math.max(0.28, Math.min(0.58, cfg.auxLinkRatio * sr));
-      const auxNodeX = midPrimaryX + (this.tipX - elbow.x) * auxBlend;
-      const auxNodeY = midPrimaryY + (this.tipY - elbow.y) * auxBlend;
-
-      this.anchor = { x: anchorX, y: anchorY };
-      this.secondaryAnchor = { x: offsetX, y: offsetY };
+      this.anchor = { x: anchor.x, y: anchor.y };
+      this.inputPoint = { x: I.x, y: I.y };
+      this.outputPoint = { x: O.x, y: O.y };
       this.reach = ik.reach;
-      this.minReach = ik.minReach;
-      this.maxReach = ik.maxReach;
+      this.minReach = minReach;
+      this.maxReach = maxReach;
       this.isClamped = ik.isClamped;
 
+      this.transformDiagnostics = {
+        magnification,
+        subdivisionRatio: f,
+        actualRatio,
+        ratioError,
+        collinearError,
+        parallelogramError,
+        isStable: !ik.isClamped && ratioError < 1e-5 && collinearError < 1e-5 && parallelogramError < 1e-5,
+        isClamped: ik.isClamped,
+        clampedReason: ik.clampedReason,
+      };
+
       this.joints = {
-        secondaryAnchor: { id: 'secondaryAnchor', x: offsetX, y: offsetY, radius: 6, role: 'pivot', accent: CONFIG.colors.steelEdge },
-        anchor: { id: 'anchor', x: anchorX, y: anchorY, radius: 10, role: 'anchor', accent: CONFIG.colors.brass },
-        midPrimary: { id: 'midPrimary', x: midPrimaryX, y: midPrimaryY, radius: 4.5, role: 'brace', accent: CONFIG.colors.gold },
-        auxNode: { id: 'auxNode', x: auxNodeX, y: auxNodeY, radius: 5.5, role: 'brace', accent: CONFIG.colors.cyan },
-        elbow: { id: 'elbow', x: elbow.x, y: elbow.y, radius: 8, role: 'elbow', accent: CONFIG.colors.brass },
-        tip: { id: 'tip', x: this.tipX, y: this.tipY, radius: 8, role: 'stylus', accent: CONFIG.colors.gold },
+        anchor: { id: 'anchor', x: anchor.x, y: anchor.y, radius: 10, role: 'anchor', accent: CONFIG.colors.brass },
+        midPrimary: { id: 'midPrimary', x: M.x, y: M.y, radius: 5, role: 'brace', accent: CONFIG.colors.gold },
+        foreMid: { id: 'foreMid', x: N.x, y: N.y, radius: 5, role: 'brace', accent: CONFIG.colors.steelEdge },
+        elbow: { id: 'elbow', x: E.x, y: E.y, radius: 8, role: 'elbow', accent: CONFIG.colors.brass },
+        inputPin: { id: 'inputPin', x: I.x, y: I.y, radius: 6, role: 'input', accent: CONFIG.colors.cyan },
+        tip: { id: 'tip', x: O.x, y: O.y, radius: 8, role: 'output', accent: CONFIG.colors.gold },
       };
 
       const makeArm = (id, role, fromKey, toKey, width, highlight) => {
@@ -698,17 +899,16 @@
       };
 
       this.arms = [
-        makeArm('braceOffset', 'secondary', 'secondaryAnchor', 'auxNode', 5.5, 'rgba(156, 216, 245, 0.35)'),
-        makeArm('braceCross', 'secondary', 'midPrimary', 'auxNode', 5, 'rgba(217, 164, 65, 0.45)'),
-        makeArm('braceBase', 'secondary', 'secondaryAnchor', 'anchor', 7, 'rgba(156, 216, 245, 0.4)'),
-        makeArm('upperPrimary', 'primary', 'anchor', 'elbow', 10, 'rgba(94, 231, 255, 0.55)'),
-        makeArm('forePrimary', 'primary', 'elbow', 'tip', 8.5, 'rgba(156, 216, 245, 0.7)'),
+        makeArm('braceInput', 'parallelogram', 'midPrimary', 'inputPin', 5.5, 'rgba(94, 231, 255, 0.48)'),
+        makeArm('braceReturn', 'parallelogram', 'inputPin', 'foreMid', 5.5, 'rgba(217, 164, 65, 0.48)'),
+        makeArm('upperPrimary', 'primary', 'anchor', 'elbow', 10, 'rgba(94, 231, 255, 0.58)'),
+        makeArm('forePrimary', 'primary', 'elbow', 'tip', 8.5, 'rgba(156, 216, 245, 0.72)'),
       ];
 
-      // Miniature tracing source point normalized inside the vault ring -> BP-02 panel
+      // Miniature tracing source point normalized from exact input pin I -> BP-02 panel
       const mp = cfg.miniPanel;
-      const normX = Math.max(0, Math.min(1, 0.5 + (this.tipX - this.cx) / (this.vaultR * 2.2)));
-      const normY = Math.max(0, Math.min(1, 0.5 + (this.tipY - this.cy) / (this.vaultR * 2.2)));
+      const normX = Math.max(0, Math.min(1, (I.x - anchor.x) / Math.max(1, maxReach * f)));
+      const normY = Math.max(0, Math.min(1, 0.8 + (I.y - anchor.y) / Math.max(1, maxReach * f)));
       this.miniatureTracePoint = {
         x: mp.x + normX * mp.w,
         y: mp.y + normY * mp.h,
@@ -717,20 +917,19 @@
         panel: { ...mp },
       };
 
-      // Projected giant wall point scaled outward from vault center along the stylus vector
-      const relX = (this.tipX - this.cx) * cfg.wallProjectionScale * sr;
-      const relY = (this.tipY - this.cy) * cfg.wallProjectionScale * sr;
-      const side = relX >= 0 ? 'RIGHT' : 'LEFT';
+      // True projected giant-wall output point directly reflects O = A + M*(I - A)
+      const side = O.x >= this.cx ? 'RIGHT' : 'LEFT';
       const wallX = side === 'RIGHT' ? this.playfieldWidth - 152 : 152;
-      const projectedY = Math.max(82, Math.min(this.playfieldHeight - 82, this.cy + relY * 0.65));
+      const withinPlayfield = O.x >= 152 && O.x <= this.playfieldWidth - 152 && O.y >= 64 && O.y <= this.playfieldHeight - 64;
       this.projectedWallPoint = {
-        x: wallX,
-        y: projectedY,
+        x: O.x,
+        y: O.y,
+        rawX: O.x,
+        rawY: O.y,
         side,
         wallX,
-        rawX: this.cx + relX,
-        rawY: this.cy + relY,
-        reach: Math.hypot(relX, relY),
+        reach: lenOA,
+        withinPlayfield,
       };
     }
 
@@ -740,7 +939,8 @@
         scaleRatio: this.scaleRatio,
         targetScaleRatio: this.targetScaleRatio,
         anchor: { ...this.anchor },
-        secondaryAnchor: { ...this.secondaryAnchor },
+        inputPoint: { ...this.inputPoint },
+        outputPoint: { ...this.outputPoint },
         joints: Object.fromEntries(Object.entries(this.joints).map(([k, v]) => [k, { ...v }])),
         arms: this.arms.map((a) => ({ ...a })),
         miniatureTracePoint: {
@@ -748,6 +948,7 @@
           panel: { ...this.miniatureTracePoint.panel },
         },
         projectedWallPoint: { ...this.projectedWallPoint },
+        transformDiagnostics: { ...this.transformDiagnostics },
         reach: this.reach,
         minReach: this.minReach,
         maxReach: this.maxReach,
@@ -804,22 +1005,23 @@
     }
 
     drawWallProjection(ctx, model) {
+      const anchor = model.anchor;
+      const inputPin = model.joints.inputPin;
       const wp = model.projectedWallPoint;
-      const tip = model.joints.tip;
-      if (!wp || !tip) return;
+      if (!anchor || !inputPin || !wp) return;
 
       ctx.save();
-      // Faint dashed projection beam from cryo stylus to giant blueprint wall point
-      ctx.strokeStyle = 'rgba(94, 231, 255, 0.14)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 6]);
+      // Exact collinear similarity ray A -> I -> O proving scale-driven projection
+      ctx.strokeStyle = 'rgba(94, 231, 255, 0.2)';
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([4, 5]);
       ctx.beginPath();
-      ctx.moveTo(tip.x, tip.y);
+      ctx.moveTo(anchor.x, anchor.y);
       ctx.lineTo(wp.x, wp.y);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Recent wall trace trail
+      // Recent scaled output trace trail on the giant wall
       if (model.wallHistory.length > 1) {
         ctx.strokeStyle = 'rgba(94, 231, 255, 0.18)';
         ctx.lineWidth = 1.4;
@@ -831,15 +1033,17 @@
         ctx.stroke();
       }
 
-      // Giant wall projected reticle marker
-      ctx.strokeStyle = 'rgba(246, 196, 83, 0.52)';
-      ctx.lineWidth = 1.2;
+      // Giant wall projection crosshair at the exact scaled output O
+      ctx.strokeStyle = model.transformDiagnostics.isStable
+        ? 'rgba(246, 196, 83, 0.42)'
+        : 'rgba(255, 107, 107, 0.6)';
+      ctx.lineWidth = 1.1;
       ctx.beginPath();
-      ctx.arc(wp.x, wp.y, 5.5, 0, Math.PI * 2);
-      ctx.moveTo(wp.x - 9, wp.y);
-      ctx.lineTo(wp.x + 9, wp.y);
-      ctx.moveTo(wp.x, wp.y - 9);
-      ctx.lineTo(wp.x, wp.y + 9);
+      ctx.arc(wp.x, wp.y, 12, 0, Math.PI * 2);
+      ctx.moveTo(wp.x - 16, wp.y);
+      ctx.lineTo(wp.x - 8, wp.y);
+      ctx.moveTo(wp.x + 8, wp.y);
+      ctx.lineTo(wp.x + 16, wp.y);
       ctx.stroke();
       ctx.restore();
     }
@@ -908,7 +1112,7 @@
       }
 
       // Structural joints directly from model.joints (skip tip, drawn below with glow)
-      for (const key of ['secondaryAnchor', 'anchor', 'midPrimary', 'auxNode', 'elbow']) {
+      for (const key of ['anchor', 'midPrimary', 'foreMid', 'elbow', 'inputPin']) {
         if (model.joints[key]) {
           this._drawJoint(ctx, model.joints[key]);
         }
@@ -2662,11 +2866,13 @@
         ctx.save();
         ctx.fillStyle = 'rgba(156, 216, 245, 0.56)';
         ctx.font = `600 7px ${this.monoFont}`;
-        ctx.fillText(`RATIO ${this.rig.scaleRatio.toFixed(2)}×`, x + 64, y + 36);
+        ctx.fillText(`MAG ${this.rig.transformDiagnostics.magnification.toFixed(2)}×`, x + 64, y + 36);
         ctx.fillStyle = 'rgba(246, 196, 83, 0.55)';
-        ctx.fillText(`${this.inputSource}`, x + 64, y + 48);
-        ctx.fillStyle = 'rgba(94, 231, 255, 0.42)';
-        ctx.fillText(`WALL ${this.rig.projectedWallPoint.side[0]}`, x + 64, y + 60);
+        ctx.fillText(`${this.inputSource} • ${this.rig.scaleRatio.toFixed(2)}`, x + 64, y + 48);
+        ctx.fillStyle = this.rig.transformDiagnostics.isStable
+          ? 'rgba(94, 242, 184, 0.5)'
+          : 'rgba(255, 107, 107, 0.68)';
+        ctx.fillText(this.rig.transformDiagnostics.isStable ? 'SYNC LOCK' : 'CLAMPED', x + 64, y + 60);
 
         // Pressure source bars
         const bx = x + 12;
