@@ -146,11 +146,18 @@
       id: 'seal-01',
       code: 'SEAL 01',
       name: 'PRIMER VALVE',
+      isTutorialRoom: true,
       bpm: 88,
       nodeCount: 4,
       loops: 2,
       pattern: [0, 1, 2, 3, 0, null, 2, null],
-      hint: 'LIT RINGS = STRIKE ON BEAT  •  HOLLOW STEPS = REST',
+      hint: 'STEP-BY-STEP CALIBRATION ROOM',
+      tutorialSteps: [
+        { id: 'ALIGN', title: '1/4 LINKAGE ALIGNMENT', instruction: 'MOVE MOUSE OR WASD/ARROWS TO STEER THE STYLUS' },
+        { id: 'SCALE', title: '2/4 SCALE ADJUSTMENT', instruction: 'PRESS 1 / 2 / 3, Q / E, OR SCROLL WHEEL TO RESIZE' },
+        { id: 'REBOUND', title: '3/4 INDIRECT REBOUND', instruction: 'PRESS SPACE OR CLICK TO BANK A SIGNAL OFF A BUMPER' },
+        { id: 'TRACE', title: '4/4 BLUEPRINT TRACE', instruction: 'FOLLOW THE CYAN SEGMENT ONTO THE GIANT WALL PATH' },
+      ],
       linkage: {
         defaultScale: 1.0,
         primaryLinkLen: 1.28,
@@ -1499,6 +1506,15 @@
       this.reboundSignals = [];
       this.reboundMarkers = [];
       this.reboundPreview = null;
+
+      // Controlled Level 1 tutorial room progression (one concept at a time)
+      this.tutorialRoom = {
+        active: false,
+        stepIndex: 0,
+        completed: false,
+        steps: [],
+        doneFlags: {},
+      };
       this.feedbackText = '';
       this.feedbackColor = CONFIG.colors.cyan;
       this.feedbackTimer = 0;
@@ -2027,6 +2043,13 @@
       this.reboundSignals = [];
       this.reboundMarkers = [];
       this.reboundPreview = null;
+      this.tutorialRoom = {
+        active: Boolean(stage.isTutorialRoom && Array.isArray(stage.tutorialSteps) && stage.tutorialSteps.length > 0),
+        stepIndex: 0,
+        completed: false,
+        steps: stage.tutorialSteps ? stage.tutorialSteps.map((s) => ({ ...s })) : [],
+        doneFlags: {},
+      };
 
       const firstTarget = this.sequence.find((s) => s.node !== null);
       if (firstTarget) {
@@ -2088,10 +2111,13 @@
 
       if (showNotice) {
         if (changed) {
+          this._markTutorialAction('SCALE');
           this._showFeedback(`SCALE ${clamped.toFixed(2)}×`, CONFIG.colors.cyan);
         } else {
           this._showBlockedHint(clamped >= cfg.maxScale ? 'SCALE AT MAX' : 'SCALE AT MIN');
         }
+      } else if (changed) {
+        this._markTutorialAction('SCALE');
       }
     }
 
@@ -2318,12 +2344,16 @@
       this.traceDistance = proj.dist;
       this.traceOnPath = proj.dist <= CONFIG.trace.segmentTolerancePx || distToEnd <= CONFIG.trace.waypointTolerancePx;
 
-      if (this.manualSteerActive && this.traceOnPath) {
+      if (this.manualSteerActive) {
+        this._markTutorialAction('ALIGN');
+      }
+      if (this.traceOnPath && this.manualSteerActive) {
         // Forgiving monotonic progress along segment when within tolerance corridor
         if (proj.t > seg.progress) {
           seg.progress = proj.t;
         }
         if (distToEnd <= CONFIG.trace.waypointTolerancePx || seg.progress >= CONFIG.trace.completeProgress) {
+          this._markTutorialAction('TRACE');
           this._completeActiveSegment(true);
         }
       }
@@ -2705,6 +2735,7 @@
 
       if (this.state === GAME_STATES.PLAYING || this.state === GAME_STATES.PAUSED) {
         this._drawHud(ctx);
+        this._drawTutorialBanner(ctx);
         this._drawTimelineStrip(ctx);
       }
 
@@ -3714,6 +3745,7 @@
               this.stageScore += CONFIG.rebound.bonusScore;
               this.particles.spawnRing(sig.targetX, sig.targetY, CONFIG.colors.mint, 12, 62);
               this._showFeedback(`BANK LOCK ×${sig.bounces}`, CONFIG.colors.mint);
+              this._markTutorialAction('REBOUND');
               sig.done = true;
             } else {
               this._showBlockedHint('REBOUND REQUIRED');
@@ -4171,6 +4203,64 @@
         ctx.setLineDash([]);
       }
 
+      ctx.restore();
+    }
+
+    _markTutorialAction(stepId) {
+      const tr = this.tutorialRoom;
+      if (!tr || !tr.active || tr.completed) return;
+      tr.doneFlags[stepId] = true;
+      const current = tr.steps[tr.stepIndex];
+      if (!current) return;
+      if (current.id === stepId) {
+        while (tr.stepIndex < tr.steps.length && tr.doneFlags[tr.steps[tr.stepIndex].id]) {
+          tr.stepIndex += 1;
+        }
+        if (tr.stepIndex >= tr.steps.length) {
+          tr.completed = true;
+          this._showFeedback('CALIBRATION READY!', CONFIG.colors.mint);
+        } else {
+          this._showFeedback(`NEXT: ${tr.steps[tr.stepIndex].id}`, CONFIG.colors.gold);
+        }
+      }
+    }
+
+    _drawTutorialBanner(ctx) {
+      const tr = this.tutorialRoom;
+      if (!tr || !tr.active || this.state !== GAME_STATES.PLAYING) return;
+
+      const bw = 390;
+      const bh = 38;
+      const bx = (this.playfield.width - bw) * 0.5;
+      const by = 12;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(6, 18, 32, 0.84)';
+      ctx.strokeStyle = tr.completed ? 'rgba(94, 242, 184, 0.65)' : 'rgba(246, 196, 83, 0.55)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 7);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (tr.completed) {
+        ctx.fillStyle = CONFIG.colors.mint;
+        ctx.font = `700 10px ${this.monoFont}`;
+        ctx.fillText('TUTORIAL COMPLETE — ALL CONCEPTS CALIBRATED', bx + bw * 0.5, by + 13);
+        ctx.fillStyle = CONFIG.colors.frost;
+        ctx.font = `600 8.5px ${this.monoFont}`;
+        ctx.fillText('FINISH THE PULSE SEQUENCE TO UNLOCK SEAL 02', bx + bw * 0.5, by + 26);
+      } else {
+        const step = tr.steps[tr.stepIndex];
+        ctx.fillStyle = CONFIG.colors.gold;
+        ctx.font = `700 10px ${this.monoFont}`;
+        ctx.fillText(step.title, bx + bw * 0.5, by + 13);
+        ctx.fillStyle = CONFIG.colors.text;
+        ctx.font = `600 8.5px ${this.monoFont}`;
+        ctx.fillText(step.instruction, bx + bw * 0.5, by + 26);
+      }
       ctx.restore();
     }
 
