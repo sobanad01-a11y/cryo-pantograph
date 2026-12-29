@@ -2693,10 +2693,20 @@
       this._updateTraceProgress();
       this._updateReboundSystem(dt);
 
-      // Check stage completion shortly after final beat
+      // Check stage completion only when the required blueprint path is fully traced
+      const tp = this.tracePath;
+      const pathFullyTraced = !tp || tp.segments.length === 0 || tp.completedCount >= tp.segments.length;
       const lastStep = this.sequence[this.sequence.length - 1];
-      if (lastStep && this.songTime > lastStep.time + this.beatSec * 0.85 && this.state === GAME_STATES.PLAYING) {
-        this._completeStage();
+      if (this.state === GAME_STATES.PLAYING) {
+        if (this.tutorialRoom && this.tutorialRoom.active) {
+          if (pathFullyTraced) {
+            this._completeStage();
+          } else if (lastStep && this.songTime > lastStep.time + this.beatSec * 0.85 && this.feedbackTimer <= 0) {
+            this._showFeedback(`TRACE ${tp.completedCount}/${tp.segments.length} • GENTLE: FOLLOW CYAN LINE`, CONFIG.colors.frost);
+          }
+        } else if (lastStep && this.songTime > lastStep.time + this.beatSec * 0.85 && pathFullyTraced) {
+          this._completeStage();
+        }
       }
     }
 
@@ -3036,10 +3046,15 @@
     }
 
     _drawFrostFractureZones(ctx) {
+      // Keep brittle frost fractures inactive during the initial tutorial room
+      const fracturesInactive = Boolean(this.tutorialRoom && this.tutorialRoom.active);
       const stabFrac = Math.max(0, Math.min(1, this.stability / CONFIG.maxStability));
-      const stressGlow = stabFrac < 0.45 ? (1 - stabFrac / 0.45) * 0.14 : 0;
+      const stressGlow = !fracturesInactive && stabFrac < 0.45 ? (1 - stabFrac / 0.45) * 0.14 : 0;
 
       ctx.save();
+      if (fracturesInactive) {
+        ctx.globalAlpha = 0.22;
+      }
       for (const zone of this.fractureZones) {
         ctx.save();
         ctx.translate(zone.x, zone.y);
