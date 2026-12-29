@@ -1285,6 +1285,97 @@
   }
 
   // =========================================================================
+  // DETERMINISTIC ELAPSED-TIME BEAT / TIMING CLOCK
+  // Driven strictly by elapsed seconds (never frame counts).
+  // Judges actions as EARLY, ON TIME, LATE, or MISS using signed offset.
+  // =========================================================================
+  class BeatClock {
+    constructor(options = {}) {
+      this.bpm = 90;
+      this.beatIntervalSec = 60 / 90;
+      this.onTimeWindowSec = CONFIG.perfectWindowSec;
+      this.inputWindowSec = CONFIG.goodWindowSec;
+      this.leadInBeats = CONFIG.leadInBeats;
+      this.elapsedSec = 0;
+      this.lastBeatIndex = -999;
+      this.lastTimingLabel = '';
+      this.lastSignedDeltaMs = 0;
+      this.configure(options);
+    }
+
+    configure(options = {}) {
+      const bpm = Number.isFinite(options.bpm) && options.bpm > 0 ? options.bpm : this.bpm;
+      this.bpm = bpm;
+      this.beatIntervalSec =
+        Number.isFinite(options.beatIntervalSec) && options.beatIntervalSec > 0
+          ? options.beatIntervalSec
+          : 60 / bpm;
+      this.onTimeWindowSec =
+        Number.isFinite(options.onTimeWindowSec) && options.onTimeWindowSec > 0
+          ? options.onTimeWindowSec
+          : CONFIG.perfectWindowSec;
+      this.inputWindowSec =
+        Number.isFinite(options.inputWindowSec) && options.inputWindowSec >= this.onTimeWindowSec
+          ? options.inputWindowSec
+          : Math.max(this.onTimeWindowSec, CONFIG.goodWindowSec);
+      this.leadInBeats = Number.isFinite(options.leadInBeats) ? Math.max(0, options.leadInBeats) : CONFIG.leadInBeats;
+    }
+
+    reset() {
+      this.elapsedSec = -this.leadInBeats * this.beatIntervalSec;
+      this.lastBeatIndex = -999;
+      this.lastTimingLabel = '';
+      this.lastSignedDeltaMs = 0;
+    }
+
+    advance(dt) {
+      const safeDt = Number.isFinite(dt) && dt > 0 ? dt : 0;
+      this.elapsedSec += safeDt;
+      const beatIndex = Math.floor(this.elapsedSec / this.beatIntervalSec);
+      const crossed = beatIndex > this.lastBeatIndex && beatIndex >= -this.leadInBeats;
+      if (crossed) {
+        this.lastBeatIndex = beatIndex;
+      }
+      return { beatIndex, crossed, phase: this.getPhase() };
+    }
+
+    getBeatTime(beatIndex) {
+      return beatIndex * this.beatIntervalSec;
+    }
+
+    getPhase() {
+      const raw = this.elapsedSec / this.beatIntervalSec;
+      return raw - Math.floor(raw);
+    }
+
+    // Deterministic visual beat indicator pulse (0..1) computed strictly from elapsed time
+    getPulseStrength() {
+      const phase = this.getPhase();
+      return Math.pow(Math.max(0, 1 - phase * 2.2), 2);
+    }
+
+    judge(targetTimeSec, actionTimeSec = this.elapsedSec) {
+      const signedDeltaSec = actionTimeSec - targetTimeSec;
+      const absDeltaSec = Math.abs(signedDeltaSec);
+      let label = 'MISS';
+      if (absDeltaSec <= this.onTimeWindowSec) {
+        label = 'ON TIME';
+      } else if (absDeltaSec <= this.inputWindowSec) {
+        label = signedDeltaSec < 0 ? 'EARLY' : 'LATE';
+      }
+      this.lastTimingLabel = label;
+      this.lastSignedDeltaMs = Math.round(signedDeltaSec * 1000);
+      return {
+        label,
+        signedDeltaSec,
+        signedDeltaMs: this.lastSignedDeltaMs,
+        absDeltaSec,
+        inWindow: label !== 'MISS',
+      };
+    }
+  }
+
+  // =========================================================================
   // CORE GAME ENGINE
   // =========================================================================
   class CryoPantographGame {
@@ -1305,6 +1396,12 @@
 
       this.audio = new AudioEngine();
       this.particles = new ParticleSystem();
+      this.beatClock = new BeatClock({
+        bpm: STAGES[0].bpm,
+        onTimeWindowSec: CONFIG.perfectWindowSec,
+        inputWindowSec: CONFIG.goodWindowSec,
+        leadInBeats: CONFIG.leadInBeats,
+      });
       this.rig = new PantographModel(STAGES[0].linkage, this.playfield);
       this.pantographRenderer = new PantographRenderer();
 
@@ -1872,8 +1969,16 @@
       this.stageIndex = Math.max(0, Math.min(STAGES.length - 1, index));
       const stage = this._currentStage();
 
-      this.beatSec = 60 / stage.bpm;
-      this.songTime = -CONFIG.leadInBeats * this.beatSec;
+      this.beatClock.configure({
+        bpm: stage.bpm,
+        beatIntervalSec: stage.beatIntervalSec,
+        onTimeWindowSec: stage.onTimeWindowSec ?? CONFIG.perfectWindowSec,
+        inputWindowSec: stage.inputWindowSec ?? CONFIG.goodWindowSec,
+        leadInBeats: CONFIG.leadInBeats,
+      });
+      this.beatClock.reset();
+      this.beatSec = this.beatClock.beatIntervalSec;
+      this.songTime = this.beatClock.elapsedSec;
       this.lastBeatIndex = -999;
 
       // Build rhythmic lock sequence
@@ -2282,10 +2387,13 @@
         }
       }
 
-      if (best && bestDelta <= CONFIG.goodWindowSec) {
+      if (best && bestDelta <= this.beatClock.inputWindowSec) {
         const pos = this._getNodePos(best.node, stage.nodeCount);
         this.rig.setTarget(pos.x, pos.y);
         best.judged = true;
+
+        const judgment = this.beatClock.judge(best.time, this.songTime);
+        const signedMs = `${judgment.signedDeltaMs >= 0 ? '+' : ''}${judgment.signedDeltaMs}ms`;
 
         this.combo += 1;
         this.maxCombo = Math.max(this.maxCombo, this.combo);
@@ -2302,7 +2410,7 @@
         }
 
         const multiplier = 1 + Math.min(3, Math.floor(this.combo / 4) * 0.5);
-        if (bestDelta <= CONFIG.perfectWindowSec) {
+        if (judgment.label === 'ON TIME') {
           best.result = 'PERFECT';
           this.perfects += 1;
           this.stageScore += Math.round(200 * multiplier);
@@ -2310,15 +2418,16 @@
           this.rig.triggerStamp(CONFIG.colors.gold);
           this.particles.spawnBurst(pos.x, pos.y, CONFIG.colors.gold, 20);
           this.particles.spawnRing(pos.x, pos.y, CONFIG.colors.gold, 16, 96);
-          this._showFeedback(`PERFECT ×${multiplier.toFixed(1)}`, CONFIG.colors.gold);
+          this._showFeedback(`ON TIME (${signedMs}) ×${multiplier.toFixed(1)}`, CONFIG.colors.gold);
           this.audio.playHit('PERFECT', best.node);
         } else {
           best.result = 'GOOD';
+          const tagColor = judgment.label === 'EARLY' ? CONFIG.colors.cyan : CONFIG.colors.mint;
           this.stageScore += Math.round(100 * multiplier);
-          this.rig.triggerStamp(CONFIG.colors.mint);
-          this.particles.spawnBurst(pos.x, pos.y, CONFIG.colors.mint, 12);
-          this.particles.spawnRing(pos.x, pos.y, CONFIG.colors.mint, 16, 74);
-          this._showFeedback('LOCKED', CONFIG.colors.mint);
+          this.rig.triggerStamp(tagColor);
+          this.particles.spawnBurst(pos.x, pos.y, tagColor, 12);
+          this.particles.spawnRing(pos.x, pos.y, tagColor, 16, 74);
+          this._showFeedback(`${judgment.label} (${signedMs})`, tagColor);
           this.audio.playHit('GOOD', best.node);
         }
         return;
@@ -2453,19 +2562,19 @@
       }
 
       const stage = this._currentStage();
-      this.songTime += dt;
+      const beatTick = this.beatClock.advance(dt);
+      this.songTime = this.beatClock.elapsedSec;
       this.dialRotation += dt * 0.04;
 
-      // Metronome pulse events
-      const beatIndex = Math.floor(this.songTime / this.beatSec);
-      if (beatIndex > this.lastBeatIndex && beatIndex >= -CONFIG.leadInBeats) {
-        this.lastBeatIndex = beatIndex;
-        this.beatPulse = 1;
-        const step = this.sequence[beatIndex];
+      // Deterministic beat indicator pulse derived strictly from elapsed time
+      this.beatPulse = this.beatClock.getPulseStrength();
+      if (beatTick.crossed) {
+        this.lastBeatIndex = beatTick.beatIndex;
+        const step = this.sequence[beatTick.beatIndex];
         if (step && step.node === null) {
           this.audio.playRestTick();
         } else {
-          this.audio.playBeatTick(beatIndex % 4 === 0);
+          this.audio.playBeatTick(beatTick.beatIndex % 4 === 0);
         }
       }
 
@@ -4210,6 +4319,7 @@
     DEFAULT_LINKAGE_CONFIG,
     PantographModel,
     PantographRenderer,
+    BeatClock,
     instance: new CryoPantographGame(),
   };
 })();
