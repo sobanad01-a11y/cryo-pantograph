@@ -63,6 +63,37 @@
   });
 
   // =========================================================================
+  // DEFAULT PANTOGRAPH LINKAGE CONFIGURATION (overridable per stage)
+  // Adjust these ratios to tune anchor position, arm lengths, scale limits,
+  // miniature tracing source panel, and giant wall projection behavior.
+  // =========================================================================
+  const DEFAULT_LINKAGE_CONFIG = Object.freeze({
+    anchorOffsetX: -1.18,
+    anchorOffsetY: 0.62,
+    primaryLinkLen: 1.24,
+    secondaryLinkLen: 1.24,
+    bendSign: -1,
+    carriageOffsetX: -0.16,
+    carriageOffsetY: -0.22,
+    primaryMidRatio: 0.52,
+    auxLinkRatio: 0.42,
+    minScale: CONFIG.input.scaleMin,
+    maxScale: CONFIG.input.scaleMax,
+    defaultScale: 1.0,
+    scalePresets: [...CONFIG.input.scalePresets],
+    followSpeed: 15,
+    scaleLerpSpeed: 12,
+    maxWorkspaceRadius: 1.15,
+    wallProjectionScale: 1.38,
+    miniPanel: Object.freeze({
+      x: 34,
+      y: 458,
+      w: 50,
+      h: 48,
+    }),
+  });
+
+  // =========================================================================
   // DECLARATIVE STAGE DEFINITIONS
   // Pattern steps: node index (0..nodeCount-1) to strike on beat, or null (rest).
   // Future stages can be appended here without modifying the engine loop.
@@ -77,6 +108,13 @@
       loops: 2,
       pattern: [0, 1, 2, 3, 0, null, 2, null],
       hint: 'LIT RINGS = STRIKE ON BEAT  •  HOLLOW STEPS = REST',
+      linkage: {
+        defaultScale: 1.0,
+        primaryLinkLen: 1.24,
+        secondaryLinkLen: 1.24,
+        auxLinkRatio: 0.42,
+        scalePresets: [0.8, 1.0, 1.2],
+      },
     },
     {
       id: 'seal-02',
@@ -87,6 +125,16 @@
       loops: 2,
       pattern: [0, 2, 4, null, 1, 3, null, 4],
       hint: 'FOLLOW THE PANTOGRAPH — SKIP THERMAL RESTS',
+      linkage: {
+        defaultScale: 0.92,
+        primaryLinkLen: 1.22,
+        secondaryLinkLen: 1.22,
+        carriageOffsetX: -0.18,
+        carriageOffsetY: -0.24,
+        auxLinkRatio: 0.38,
+        scalePresets: [0.78, 0.95, 1.15],
+        wallProjectionScale: 1.44,
+      },
     },
     {
       id: 'seal-03',
@@ -97,6 +145,18 @@
       loops: 2,
       pattern: [0, 2, 4, 1, null, 3, 5, 2, 0, null, 4, 1],
       hint: 'KEEP PHASE ALIGNED THROUGH THE FULL SEQUENCE',
+      linkage: {
+        defaultScale: 1.08,
+        primaryLinkLen: 1.3,
+        secondaryLinkLen: 1.28,
+        carriageOffsetX: -0.15,
+        carriageOffsetY: -0.2,
+        auxLinkRatio: 0.46,
+        minScale: 0.8,
+        maxScale: 1.3,
+        scalePresets: [0.85, 1.05, 1.25],
+        wallProjectionScale: 1.52,
+      },
     },
   ];
 
@@ -344,30 +404,164 @@
   }
 
   // =========================================================================
-  // ARTICULATED 2D PANTOGRAPH LINKAGE
-  // Solves a twin-link arm with parallelogram cross-bracing from an anchor
-  // pivot to the current cryo stylus target on the vault ring.
+  // REUSABLE PANTOGRAPH DATA MODEL (pure state + kinematics, zero Canvas code)
+  // Tracks anchor, secondary pivot, linked arms, joints, miniature tracing
+  // point, projected giant wall point, scale ratio, and current config.
   // =========================================================================
-  class PantographRig {
-    constructor() {
-      this.tipX = 0;
-      this.tipY = 0;
-      this.targetX = 0;
-      this.targetY = 0;
+  class PantographModel {
+    constructor(stageLinkage = null, playfield = CONFIG.playfield) {
+      this.cx = playfield.cx;
+      this.cy = playfield.cy;
+      this.vaultR = playfield.vaultR;
+      this.playfieldWidth = playfield.width;
+      this.playfieldHeight = playfield.height;
+
+      this.config = this._mergeConfig(stageLinkage);
+      this.scaleRatio = this.config.defaultScale;
+      this.targetScaleRatio = this.config.defaultScale;
+
+      this.tipX = this.cx + this.vaultR * 0.88;
+      this.tipY = this.cy;
+      this.targetX = this.tipX;
+      this.targetY = this.tipY;
+
       this.pulseFlash = 0;
       this.flashColor = CONFIG.colors.cyan;
-      this.scaleRatio = 1.0;
-      this.targetScaleRatio = 1.0;
       this.manualReticle = false;
       this.initialized = false;
+
+      // Derived kinematic model state (updated exclusively by _solveKinematics)
+      this.anchor = { x: 0, y: 0 };
+      this.secondaryAnchor = { x: 0, y: 0 };
+      this.joints = {};
+      this.arms = [];
+      this.miniatureTracePoint = {
+        x: 0,
+        y: 0,
+        normX: 0.5,
+        normY: 0.5,
+        panel: { ...this.config.miniPanel },
+      };
+      this.projectedWallPoint = {
+        x: 0,
+        y: 0,
+        side: 'LEFT',
+        wallX: 0,
+        reach: 0,
+      };
+      this.reach = 0;
+      this.minReach = 0;
+      this.maxReach = 0;
+      this.isClamped = false;
+
+      // Bounded ring buffers of recent trace positions
+      this.tracingHistory = [];
+      this.wallHistory = [];
+      this._maxHistory = 24;
+      this._traceAccum = 0;
+
+      this._solveKinematics();
+    }
+
+    _mergeConfig(stageLinkage) {
+      const overrides = stageLinkage && typeof stageLinkage === 'object' ? stageLinkage : {};
+      const miniPanel = {
+        ...DEFAULT_LINKAGE_CONFIG.miniPanel,
+        ...(overrides.miniPanel && typeof overrides.miniPanel === 'object' ? overrides.miniPanel : {}),
+      };
+      const presets = Array.isArray(overrides.scalePresets) && overrides.scalePresets.length > 0
+        ? [...overrides.scalePresets]
+        : [...DEFAULT_LINKAGE_CONFIG.scalePresets];
+
+      return {
+        ...DEFAULT_LINKAGE_CONFIG,
+        ...overrides,
+        scalePresets: presets,
+        miniPanel,
+      };
+    }
+
+    configure(stageLinkage, playfield = null) {
+      if (playfield) {
+        this.cx = playfield.cx;
+        this.cy = playfield.cy;
+        this.vaultR = playfield.vaultR;
+        this.playfieldWidth = playfield.width;
+        this.playfieldHeight = playfield.height;
+      }
+      this.config = this._mergeConfig(stageLinkage);
+      this.scaleRatio = this._clampScale(this.config.defaultScale);
+      this.targetScaleRatio = this.scaleRatio;
+      this.resetTrace();
+      this._solveKinematics();
+    }
+
+    _clampScale(ratio) {
+      return Math.max(
+        this.config.minScale,
+        Math.min(this.config.maxScale, Math.round(ratio * 100) / 100),
+      );
     }
 
     setScaleRatio(ratio) {
-      this.targetScaleRatio = Math.max(CONFIG.input.scaleMin, Math.min(CONFIG.input.scaleMax, ratio));
+      this.targetScaleRatio = this._clampScale(ratio);
+      return this.targetScaleRatio;
+    }
+
+    snapScaleRatio(ratio) {
+      const clamped = this._clampScale(ratio);
+      this.scaleRatio = clamped;
+      this.targetScaleRatio = clamped;
+      this._solveKinematics();
+      return clamped;
     }
 
     setManualReticle(active) {
       this.manualReticle = Boolean(active);
+    }
+
+    resetTrace() {
+      this.tracingHistory = [];
+      this.wallHistory = [];
+      this._traceAccum = 0;
+    }
+
+    clampTarget(x, y) {
+      const cfg = this.config;
+      const dx = x - this.cx;
+      const dy = y - this.cy;
+      const maxVaultDist = this.vaultR * cfg.maxWorkspaceRadius;
+      let cx = x;
+      let cy = y;
+      const dist = Math.hypot(dx, dy);
+      let clamped = false;
+      if (dist > maxVaultDist) {
+        cx = this.cx + (dx / dist) * maxVaultDist;
+        cy = this.cy + (dy / dist) * maxVaultDist;
+        clamped = true;
+      }
+
+      const anchorX = this.cx + this.vaultR * cfg.anchorOffsetX;
+      const anchorY = this.cy + this.vaultR * cfg.anchorOffsetY;
+      const reachFactor = Math.max(0.95, 1 + (this.targetScaleRatio - 1) * 0.35);
+      const l1 = this.vaultR * cfg.primaryLinkLen * reachFactor;
+      const l2 = this.vaultR * cfg.secondaryLinkLen * reachFactor;
+      const maxReach = l1 + l2 - 12;
+      const minReach = Math.abs(l1 - l2) + 40;
+
+      const ax = cx - anchorX;
+      const ay = cy - anchorY;
+      const ad = Math.hypot(ax, ay) || 1;
+      if (ad > maxReach) {
+        cx = anchorX + (ax / ad) * maxReach;
+        cy = anchorY + (ay / ad) * maxReach;
+        clamped = true;
+      } else if (ad < minReach) {
+        cx = anchorX + (ax / ad) * minReach;
+        cy = anchorY + (ay / ad) * minReach;
+        clamped = true;
+      }
+      return { x: cx, y: cy, clamped };
     }
 
     snapTo(x, y) {
@@ -376,6 +570,7 @@
       this.targetX = x;
       this.targetY = y;
       this.initialized = true;
+      this._solveKinematics();
     }
 
     setTarget(x, y) {
@@ -392,11 +587,34 @@
     }
 
     update(dt) {
-      const follow = 1 - Math.exp(-15 * dt);
+      const follow = 1 - Math.exp(-this.config.followSpeed * dt);
       this.tipX += (this.targetX - this.tipX) * follow;
       this.tipY += (this.targetY - this.tipY) * follow;
-      this.scaleRatio += (this.targetScaleRatio - this.scaleRatio) * (1 - Math.exp(-12 * dt));
+
+      const scaleFollow = 1 - Math.exp(-this.config.scaleLerpSpeed * dt);
+      this.scaleRatio += (this.targetScaleRatio - this.scaleRatio) * scaleFollow;
       this.pulseFlash = Math.max(0, this.pulseFlash - dt * 3.8);
+
+      this._solveKinematics();
+
+      this._traceAccum += dt;
+      if (this._traceAccum >= 0.04) {
+        this._traceAccum = 0;
+        this.tracingHistory.push({
+          x: this.miniatureTracePoint.x,
+          y: this.miniatureTracePoint.y,
+        });
+        if (this.tracingHistory.length > this._maxHistory) {
+          this.tracingHistory.shift();
+        }
+        this.wallHistory.push({
+          x: this.projectedWallPoint.x,
+          y: this.projectedWallPoint.y,
+        });
+        if (this.wallHistory.length > this._maxHistory) {
+          this.wallHistory.shift();
+        }
+      }
     }
 
     _solveElbow(ox, oy, tx, ty, l1, l2, bendSign) {
@@ -408,80 +626,270 @@
       const d = Math.max(minReach, Math.min(maxReach, rawDist || 1));
       const baseAngle = Math.atan2(dy, dx);
       const cosA = (l1 * l1 + d * d - l2 * l2) / (2 * l1 * d);
-      const clamped = Math.max(-1, Math.min(1, cosA));
-      const angle = baseAngle + bendSign * Math.acos(clamped);
+      const clampedCos = Math.max(-1, Math.min(1, cosA));
+      const angle = baseAngle + bendSign * Math.acos(clampedCos);
       return {
-        x: ox + Math.cos(angle) * l1,
-        y: oy + Math.sin(angle) * l1,
+        elbow: {
+          x: ox + Math.cos(angle) * l1,
+          y: oy + Math.sin(angle) * l1,
+        },
+        reach: rawDist,
+        minReach,
+        maxReach,
+        isClamped: rawDist > maxReach || rawDist < minReach,
       };
     }
 
-    _drawStrut(ctx, x1, y1, x2, y2, width, highlight) {
+    _solveKinematics() {
+      const cfg = this.config;
+      const sr = this.scaleRatio;
+      const reachFactor = Math.max(0.95, 1 + (sr - 1) * 0.35);
+
+      const anchorX = this.cx + this.vaultR * cfg.anchorOffsetX;
+      const anchorY = this.cy + this.vaultR * cfg.anchorOffsetY;
+      const l1 = this.vaultR * cfg.primaryLinkLen * reachFactor;
+      const l2 = this.vaultR * cfg.secondaryLinkLen * reachFactor;
+
+      const ik = this._solveElbow(anchorX, anchorY, this.tipX, this.tipY, l1, l2, cfg.bendSign);
+      const elbow = ik.elbow;
+
+      const offsetX = anchorX + this.vaultR * (cfg.carriageOffsetX * sr);
+      const offsetY = anchorY + this.vaultR * (cfg.carriageOffsetY * sr);
+
+      const midPrimaryX = anchorX + (elbow.x - anchorX) * cfg.primaryMidRatio;
+      const midPrimaryY = anchorY + (elbow.y - anchorY) * cfg.primaryMidRatio;
+
+      const auxBlend = Math.max(0.28, Math.min(0.58, cfg.auxLinkRatio * sr));
+      const auxNodeX = midPrimaryX + (this.tipX - elbow.x) * auxBlend;
+      const auxNodeY = midPrimaryY + (this.tipY - elbow.y) * auxBlend;
+
+      this.anchor = { x: anchorX, y: anchorY };
+      this.secondaryAnchor = { x: offsetX, y: offsetY };
+      this.reach = ik.reach;
+      this.minReach = ik.minReach;
+      this.maxReach = ik.maxReach;
+      this.isClamped = ik.isClamped;
+
+      this.joints = {
+        secondaryAnchor: { id: 'secondaryAnchor', x: offsetX, y: offsetY, radius: 6, role: 'pivot', accent: CONFIG.colors.steelEdge },
+        anchor: { id: 'anchor', x: anchorX, y: anchorY, radius: 10, role: 'anchor', accent: CONFIG.colors.brass },
+        midPrimary: { id: 'midPrimary', x: midPrimaryX, y: midPrimaryY, radius: 4.5, role: 'brace', accent: CONFIG.colors.gold },
+        auxNode: { id: 'auxNode', x: auxNodeX, y: auxNodeY, radius: 5.5, role: 'brace', accent: CONFIG.colors.cyan },
+        elbow: { id: 'elbow', x: elbow.x, y: elbow.y, radius: 8, role: 'elbow', accent: CONFIG.colors.brass },
+        tip: { id: 'tip', x: this.tipX, y: this.tipY, radius: 8, role: 'stylus', accent: CONFIG.colors.gold },
+      };
+
+      const makeArm = (id, role, fromKey, toKey, width, highlight) => {
+        const a = this.joints[fromKey];
+        const b = this.joints[toKey];
+        return {
+          id,
+          role,
+          from: fromKey,
+          to: toKey,
+          x1: a.x,
+          y1: a.y,
+          x2: b.x,
+          y2: b.y,
+          length: Math.hypot(b.x - a.x, b.y - a.y),
+          width,
+          highlight,
+        };
+      };
+
+      this.arms = [
+        makeArm('braceOffset', 'secondary', 'secondaryAnchor', 'auxNode', 5.5, 'rgba(156, 216, 245, 0.35)'),
+        makeArm('braceCross', 'secondary', 'midPrimary', 'auxNode', 5, 'rgba(217, 164, 65, 0.45)'),
+        makeArm('braceBase', 'secondary', 'secondaryAnchor', 'anchor', 7, 'rgba(156, 216, 245, 0.4)'),
+        makeArm('upperPrimary', 'primary', 'anchor', 'elbow', 10, 'rgba(94, 231, 255, 0.55)'),
+        makeArm('forePrimary', 'primary', 'elbow', 'tip', 8.5, 'rgba(156, 216, 245, 0.7)'),
+      ];
+
+      // Miniature tracing source point normalized inside the vault ring -> BP-02 panel
+      const mp = cfg.miniPanel;
+      const normX = Math.max(0, Math.min(1, 0.5 + (this.tipX - this.cx) / (this.vaultR * 2.2)));
+      const normY = Math.max(0, Math.min(1, 0.5 + (this.tipY - this.cy) / (this.vaultR * 2.2)));
+      this.miniatureTracePoint = {
+        x: mp.x + normX * mp.w,
+        y: mp.y + normY * mp.h,
+        normX,
+        normY,
+        panel: { ...mp },
+      };
+
+      // Projected giant wall point scaled outward from vault center along the stylus vector
+      const relX = (this.tipX - this.cx) * cfg.wallProjectionScale * sr;
+      const relY = (this.tipY - this.cy) * cfg.wallProjectionScale * sr;
+      const side = relX >= 0 ? 'RIGHT' : 'LEFT';
+      const wallX = side === 'RIGHT' ? this.playfieldWidth - 152 : 152;
+      const projectedY = Math.max(82, Math.min(this.playfieldHeight - 82, this.cy + relY * 0.65));
+      this.projectedWallPoint = {
+        x: wallX,
+        y: projectedY,
+        side,
+        wallX,
+        rawX: this.cx + relX,
+        rawY: this.cy + relY,
+        reach: Math.hypot(relX, relY),
+      };
+    }
+
+    getSnapshot() {
+      return {
+        config: { ...this.config, scalePresets: [...this.config.scalePresets], miniPanel: { ...this.config.miniPanel } },
+        scaleRatio: this.scaleRatio,
+        targetScaleRatio: this.targetScaleRatio,
+        anchor: { ...this.anchor },
+        secondaryAnchor: { ...this.secondaryAnchor },
+        joints: Object.fromEntries(Object.entries(this.joints).map(([k, v]) => [k, { ...v }])),
+        arms: this.arms.map((a) => ({ ...a })),
+        miniatureTracePoint: {
+          ...this.miniatureTracePoint,
+          panel: { ...this.miniatureTracePoint.panel },
+        },
+        projectedWallPoint: { ...this.projectedWallPoint },
+        reach: this.reach,
+        minReach: this.minReach,
+        maxReach: this.maxReach,
+        isClamped: this.isClamped,
+      };
+    }
+  }
+
+  // =========================================================================
+  // PURE PANTOGRAPH CANVAS RENDERER (reads PantographModel, zero IK/state mutation)
+  // =========================================================================
+  class PantographRenderer {
+    _drawStrut(ctx, arm) {
       ctx.save();
       ctx.lineCap = 'round';
       ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
-      ctx.lineWidth = width + 3;
+      ctx.lineWidth = arm.width + 3;
       ctx.beginPath();
-      ctx.moveTo(x1, y1 + 3);
-      ctx.lineTo(x2, y2 + 3);
+      ctx.moveTo(arm.x1, arm.y1 + 3);
+      ctx.lineTo(arm.x2, arm.y2 + 3);
       ctx.stroke();
 
       ctx.strokeStyle = CONFIG.colors.steelMid;
-      ctx.lineWidth = width;
+      ctx.lineWidth = arm.width;
       ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
+      ctx.moveTo(arm.x1, arm.y1);
+      ctx.lineTo(arm.x2, arm.y2);
       ctx.stroke();
 
-      ctx.strokeStyle = highlight;
-      ctx.lineWidth = Math.max(1.2, width * 0.28);
+      ctx.strokeStyle = arm.highlight;
+      ctx.lineWidth = Math.max(1.2, arm.width * 0.28);
       ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
+      ctx.moveTo(arm.x1, arm.y1);
+      ctx.lineTo(arm.x2, arm.y2);
       ctx.stroke();
       ctx.restore();
     }
 
-    _drawJoint(ctx, x, y, r, accent = CONFIG.colors.brass) {
+    _drawJoint(ctx, joint) {
       ctx.save();
       ctx.fillStyle = CONFIG.colors.steelDark;
-      ctx.strokeStyle = accent;
+      ctx.strokeStyle = joint.accent || CONFIG.colors.brass;
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.arc(joint.x, joint.y, joint.radius, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
 
       ctx.fillStyle = '#e7f4ff';
       ctx.beginPath();
-      ctx.arc(x, y, r * 0.34, 0, Math.PI * 2);
+      ctx.arc(joint.x, joint.y, joint.radius * 0.34, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
 
-    draw(ctx, cx, cy, vaultR) {
-      // Anchor pivot seated along lower-left vault carriage
-      const anchorX = cx - vaultR * 1.18;
-      const anchorY = cy + vaultR * 0.62;
-      const reachFactor = 1 + (this.scaleRatio - 1) * 0.35;
-      const l1 = vaultR * 1.24 * Math.max(0.95, reachFactor);
-      const l2 = vaultR * 1.24 * Math.max(0.95, reachFactor);
+    drawWallProjection(ctx, model) {
+      const wp = model.projectedWallPoint;
+      const tip = model.joints.tip;
+      if (!wp || !tip) return;
 
-      const tx = this.tipX;
-      const ty = this.tipY;
+      ctx.save();
+      // Faint dashed projection beam from cryo stylus to giant blueprint wall point
+      ctx.strokeStyle = 'rgba(94, 231, 255, 0.14)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 6]);
+      ctx.beginPath();
+      ctx.moveTo(tip.x, tip.y);
+      ctx.lineTo(wp.x, wp.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
 
-      const elbowA = this._solveElbow(anchorX, anchorY, tx, ty, l1, l2, -1);
+      // Recent wall trace trail
+      if (model.wallHistory.length > 1) {
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.18)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(model.wallHistory[0].x, model.wallHistory[0].y);
+        for (let i = 1; i < model.wallHistory.length; i += 1) {
+          ctx.lineTo(model.wallHistory[i].x, model.wallHistory[i].y);
+        }
+        ctx.stroke();
+      }
 
-      // Parallelogram secondary offset pivot scaled by pantograph ratio
-      const offsetX = anchorX - vaultR * (0.16 * this.scaleRatio);
-      const offsetY = anchorY - vaultR * (0.22 * this.scaleRatio);
-      const midPrimaryX = (anchorX + elbowA.x) * 0.52;
-      const midPrimaryY = (anchorY + elbowA.y) * 0.52;
-      const linkVecX = tx - elbowA.x;
-      const linkVecY = ty - elbowA.y;
-      const auxBlend = Math.max(0.28, Math.min(0.58, 0.42 * this.scaleRatio));
-      const auxNodeX = midPrimaryX + linkVecX * auxBlend;
-      const auxNodeY = midPrimaryY + linkVecY * auxBlend;
+      // Giant wall projected reticle marker
+      ctx.strokeStyle = 'rgba(246, 196, 83, 0.52)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(wp.x, wp.y, 5.5, 0, Math.PI * 2);
+      ctx.moveTo(wp.x - 9, wp.y);
+      ctx.lineTo(wp.x + 9, wp.y);
+      ctx.moveTo(wp.x, wp.y - 9);
+      ctx.lineTo(wp.x, wp.y + 9);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    drawMiniatureTrace(ctx, model) {
+      const mt = model.miniatureTracePoint;
+      if (!mt) return;
+      const p = mt.panel;
+
+      ctx.save();
+      // Miniature drafting trace box
+      ctx.fillStyle = 'rgba(4, 14, 26, 0.58)';
+      ctx.strokeStyle = 'rgba(94, 210, 245, 0.24)';
+      ctx.lineWidth = 0.9;
+      ctx.fillRect(p.x, p.y, p.w, p.h);
+      ctx.strokeRect(p.x, p.y, p.w, p.h);
+
+      // Mini crosshairs
+      ctx.strokeStyle = 'rgba(156, 216, 245, 0.14)';
+      ctx.beginPath();
+      ctx.moveTo(p.x + p.w * 0.5, p.y + 2);
+      ctx.lineTo(p.x + p.w * 0.5, p.y + p.h - 2);
+      ctx.moveTo(p.x + 2, p.y + p.h * 0.5);
+      ctx.lineTo(p.x + p.w - 2, p.y + p.h * 0.5);
+      ctx.stroke();
+
+      // Historical trace path
+      if (model.tracingHistory.length > 1) {
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.52)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(model.tracingHistory[0].x, model.tracingHistory[0].y);
+        for (let i = 1; i < model.tracingHistory.length; i += 1) {
+          ctx.lineTo(model.tracingHistory[i].x, model.tracingHistory[i].y);
+        }
+        ctx.stroke();
+      }
+
+      // Live miniature tracing point
+      ctx.fillStyle = CONFIG.colors.gold;
+      ctx.beginPath();
+      ctx.arc(mt.x, mt.y, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    draw(ctx, model) {
+      const anchor = model.anchor;
+      const tip = model.joints.tip;
+      if (!tip) return;
 
       // Ground carriage rail
       ctx.save();
@@ -489,67 +897,63 @@
       ctx.strokeStyle = 'rgba(156, 216, 245, 0.28)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.arc(anchorX, anchorY, 22, 0, Math.PI * 2);
+      ctx.arc(anchor.x, anchor.y, 22, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       ctx.restore();
 
-      // Secondary pantograph cross-linkages
-      this._drawStrut(ctx, offsetX, offsetY, auxNodeX, auxNodeY, 5.5, 'rgba(156, 216, 245, 0.35)');
-      this._drawStrut(ctx, midPrimaryX, midPrimaryY, auxNodeX, auxNodeY, 5, 'rgba(217, 164, 65, 0.45)');
-      this._drawStrut(ctx, offsetX, offsetY, anchorX, anchorY, 7, 'rgba(156, 216, 245, 0.4)');
+      // Secondary and primary linked arms directly from model.arms
+      for (const arm of model.arms) {
+        this._drawStrut(ctx, arm);
+      }
 
-      // Primary twin articulated arms
-      this._drawStrut(ctx, anchorX, anchorY, elbowA.x, elbowA.y, 10, 'rgba(94, 231, 255, 0.55)');
-      this._drawStrut(ctx, elbowA.x, elbowA.y, tx, ty, 8.5, 'rgba(156, 216, 245, 0.7)');
+      // Structural joints directly from model.joints (skip tip, drawn below with glow)
+      for (const key of ['secondaryAnchor', 'anchor', 'midPrimary', 'auxNode', 'elbow']) {
+        if (model.joints[key]) {
+          this._drawJoint(ctx, model.joints[key]);
+        }
+      }
 
-      // Joints
-      this._drawJoint(ctx, offsetX, offsetY, 6, CONFIG.colors.steelEdge);
-      this._drawJoint(ctx, anchorX, anchorY, 10, CONFIG.colors.brass);
-      this._drawJoint(ctx, midPrimaryX, midPrimaryY, 4.5, CONFIG.colors.gold);
-      this._drawJoint(ctx, auxNodeX, auxNodeY, 5.5, CONFIG.colors.cyan);
-      this._drawJoint(ctx, elbowA.x, elbowA.y, 8, CONFIG.colors.brass);
-
-      // Cryo stylus tip scaled subtly with pantograph ratio
-      const tipScale = 0.85 + this.scaleRatio * 0.2;
-      const glowR = (14 + this.pulseFlash * 18) * tipScale;
+      // Cryo stylus tip scaled subtly with model.scaleRatio
+      const tipScale = 0.85 + model.scaleRatio * 0.2;
+      const glowR = (14 + model.pulseFlash * 18) * tipScale;
       ctx.save();
-      const grad = ctx.createRadialGradient(tx, ty, 2, tx, ty, glowR);
-      grad.addColorStop(0, this.pulseFlash > 0.1 ? this.flashColor : CONFIG.colors.cyan);
+      const grad = ctx.createRadialGradient(tip.x, tip.y, 2, tip.x, tip.y, glowR);
+      grad.addColorStop(0, model.pulseFlash > 0.1 ? model.flashColor : CONFIG.colors.cyan);
       grad.addColorStop(1, 'rgba(94, 231, 255, 0)');
       ctx.fillStyle = grad;
       ctx.beginPath();
-      ctx.arc(tx, ty, glowR, 0, Math.PI * 2);
+      ctx.arc(tip.x, tip.y, glowR, 0, Math.PI * 2);
       ctx.fill();
 
-      if (this.manualReticle) {
+      if (model.manualReticle) {
         const retR = 14 * tipScale;
         ctx.strokeStyle = 'rgba(246, 196, 83, 0.72)';
         ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.arc(tx, ty, retR, 0, Math.PI * 2);
-        ctx.moveTo(tx - retR - 4, ty);
-        ctx.lineTo(tx - retR + 3, ty);
-        ctx.moveTo(tx + retR - 3, ty);
-        ctx.lineTo(tx + retR + 4, ty);
-        ctx.moveTo(tx, ty - retR - 4);
-        ctx.lineTo(tx, ty - retR + 3);
-        ctx.moveTo(tx, ty + retR - 3);
-        ctx.lineTo(tx, ty + retR + 4);
+        ctx.arc(tip.x, tip.y, retR, 0, Math.PI * 2);
+        ctx.moveTo(tip.x - retR - 4, tip.y);
+        ctx.lineTo(tip.x - retR + 3, tip.y);
+        ctx.moveTo(tip.x + retR - 3, tip.y);
+        ctx.lineTo(tip.x + retR + 4, tip.y);
+        ctx.moveTo(tip.x, tip.y - retR - 4);
+        ctx.lineTo(tip.x, tip.y - retR + 3);
+        ctx.moveTo(tip.x, tip.y + retR - 3);
+        ctx.lineTo(tip.x, tip.y + retR + 4);
         ctx.stroke();
       }
 
       ctx.fillStyle = '#071422';
-      ctx.strokeStyle = this.pulseFlash > 0.1 ? this.flashColor : CONFIG.colors.gold;
+      ctx.strokeStyle = model.pulseFlash > 0.1 ? model.flashColor : CONFIG.colors.gold;
       ctx.lineWidth = 2.4;
       ctx.beginPath();
-      ctx.arc(tx, ty, 8, 0, Math.PI * 2);
+      ctx.arc(tip.x, tip.y, tip.radius, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
 
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
-      ctx.arc(tx, ty, 2.8, 0, Math.PI * 2);
+      ctx.arc(tip.x, tip.y, 2.8, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
@@ -576,7 +980,8 @@
 
       this.audio = new AudioEngine();
       this.particles = new ParticleSystem();
-      this.rig = new PantographRig();
+      this.rig = new PantographModel(STAGES[0].linkage, this.playfield);
+      this.pantographRenderer = new PantographRenderer();
 
       // DOM hooks
       this.ui = {
@@ -1172,6 +1577,11 @@
       this.rig.setManualReticle(false);
       this.rig.setScaleRatio(this.pantographScale);
 
+      // Apply per-level pantograph linkage configuration & default scale
+      this.rig.configure(stage.linkage, this.playfield);
+      this.pantographScale = this.rig.scaleRatio;
+      this.rig.setManualReticle(false);
+
       const firstTarget = this.sequence.find((s) => s.node !== null);
       if (firstTarget) {
         const pos = this._getNodePos(firstTarget.node, stage.nodeCount);
@@ -1203,35 +1613,7 @@
     }
 
     _clampToWorkspace(x, y) {
-      const dx = x - this.cx;
-      const dy = y - this.cy;
-      const maxVaultDist = this.vaultR * 1.15;
-      let cx = x;
-      let cy = y;
-      const dist = Math.hypot(dx, dy);
-      if (dist > maxVaultDist) {
-        cx = this.cx + (dx / dist) * maxVaultDist;
-        cy = this.cy + (dy / dist) * maxVaultDist;
-      }
-
-      // Clamp to reachable pantograph arm workspace from anchor pivot
-      const anchorX = this.cx - this.vaultR * 1.18;
-      const anchorY = this.cy + this.vaultR * 0.62;
-      const reachFactor = 1 + (this.pantographScale - 1) * 0.35;
-      const l = this.vaultR * 1.24 * Math.max(0.95, reachFactor);
-      const maxReach = l * 2 - 12;
-      const minReach = 40;
-      const ax = cx - anchorX;
-      const ay = cy - anchorY;
-      const ad = Math.hypot(ax, ay) || 1;
-      if (ad > maxReach) {
-        cx = anchorX + (ax / ad) * maxReach;
-        cy = anchorY + (ay / ad) * maxReach;
-      } else if (ad < minReach) {
-        cx = anchorX + (ax / ad) * minReach;
-        cy = anchorY + (ay / ad) * minReach;
-      }
-      return { x: cx, y: cy };
+      return this.rig.clampTarget(x, y);
     }
 
     _applyManualPointerSteer(x, y) {
@@ -1246,10 +1628,10 @@
     }
 
     _setPantographScale(next, showNotice = false) {
-      const clamped = Math.max(CONFIG.input.scaleMin, Math.min(CONFIG.input.scaleMax, Math.round(next * 100) / 100));
+      const cfg = this.rig.config;
+      const clamped = this.rig.setScaleRatio(next);
       const changed = Math.abs(clamped - this.pantographScale) > 0.001;
       this.pantographScale = clamped;
-      this.rig.setScaleRatio(clamped);
 
       if (this.manualSteerActive) {
         const reClamped = this._clampToWorkspace(this.manualSteerX, this.manualSteerY);
@@ -1262,7 +1644,7 @@
         if (changed) {
           this._showFeedback(`SCALE ${clamped.toFixed(2)}×`, CONFIG.colors.cyan);
         } else {
-          this._showBlockedHint(clamped >= CONFIG.input.scaleMax ? 'SCALE AT MAX' : 'SCALE AT MIN');
+          this._showBlockedHint(clamped >= cfg.maxScale ? 'SCALE AT MAX' : 'SCALE AT MIN');
         }
       }
     }
@@ -1338,12 +1720,14 @@
         return;
       }
 
-      // Scale presets (1/2/3) and auto-assist reset (0) during active play
+      // Scale presets (1/2/3 from current level linkage config) and auto-assist reset (0)
       if (this.state === GAME_STATES.PLAYING && !e.repeat) {
         if (code === 'Digit1' || code === 'Digit2' || code === 'Digit3') {
           e.preventDefault();
           const presetIdx = code === 'Digit1' ? 0 : code === 'Digit2' ? 1 : 2;
-          this._setPantographScale(CONFIG.input.scalePresets[presetIdx], true);
+          const presets = this.rig.config.scalePresets;
+          const targetScale = presets[Math.min(presetIdx, presets.length - 1)];
+          this._setPantographScale(targetScale, true);
           return;
         }
         if (code === 'Digit0') {
@@ -1712,8 +2096,9 @@
 
       this._drawPlayfieldFrame(ctx);
       this._drawVaultScene(ctx);
+      this.pantographRenderer.drawWallProjection(ctx, this.rig);
       this._drawVaultMechanism(ctx);
-      this.rig.draw(ctx, this.cx, this.cy, this.vaultR);
+      this.pantographRenderer.draw(ctx, this.rig);
       this.particles.drawEffects(ctx);
 
       if (this.state === GAME_STATES.PLAYING || this.state === GAME_STATES.PAUSED) {
@@ -2263,7 +2648,7 @@
         ctx.restore();
       }
 
-      // 2. Bottom-Left: Pantograph Linkage Source Spec + Pressure Bars
+      // 2. Bottom-Left: Live Miniature Tracing Source Point + Pressure Bars
       {
         const x = 24;
         const y = 434;
@@ -2271,26 +2656,17 @@
         const h = 118;
         drawPanelFrame(x, y, w, h, 'BP-02 // ARM', CONFIG.colors.gold);
 
-        ctx.save();
-        // Tiny schematic pantograph diamond
-        const mx = x + 36;
-        const my = y + 56;
-        const flex = Math.sin(t * 1.4) * 5;
-        ctx.strokeStyle = 'rgba(246, 196, 83, 0.48)';
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(mx - 18, my + 10);
-        ctx.lineTo(mx - 4, my - 12 + flex * 0.4);
-        ctx.lineTo(mx + 22, my + flex * 0.2);
-        ctx.lineTo(mx + 4, my + 18 - flex * 0.3);
-        ctx.closePath();
-        ctx.stroke();
+        // Live miniature tracing source point & trail directly from PantographModel
+        this.pantographRenderer.drawMiniatureTrace(ctx, this.rig);
 
+        ctx.save();
         ctx.fillStyle = 'rgba(156, 216, 245, 0.56)';
         ctx.font = `600 7px ${this.monoFont}`;
-        ctx.fillText(`RATIO ${this.pantographScale.toFixed(2)}×`, x + 60, y + 36);
+        ctx.fillText(`RATIO ${this.rig.scaleRatio.toFixed(2)}×`, x + 64, y + 36);
         ctx.fillStyle = 'rgba(246, 196, 83, 0.55)';
-        ctx.fillText(`${this.inputSource}`, x + 60, y + 48);
+        ctx.fillText(`${this.inputSource}`, x + 64, y + 48);
+        ctx.fillStyle = 'rgba(94, 231, 255, 0.42)';
+        ctx.fillText(`WALL ${this.rig.projectedWallPoint.side[0]}`, x + 64, y + 60);
 
         // Pressure source bars
         const bx = x + 12;
@@ -2779,9 +3155,9 @@
       const gaugeY = 51;
       const gaugeW = 84;
       const gaugeH = 5;
-      const scaleFrac =
-        (this.pantographScale - CONFIG.input.scaleMin) /
-        (CONFIG.input.scaleMax - CONFIG.input.scaleMin);
+      const lcfg = this.rig.config;
+      const scaleSpan = Math.max(0.01, lcfg.maxScale - lcfg.minScale);
+      const scaleFrac = (this.pantographScale - lcfg.minScale) / scaleSpan;
 
       ctx.textAlign = 'left';
       ctx.font = `600 9px ${this.monoFont}`;
@@ -2796,8 +3172,8 @@
       ctx.fillRect(gaugeX, gaugeY, gaugeW, gaugeH);
       ctx.fillStyle = CONFIG.colors.cyan;
       ctx.fillRect(gaugeX, gaugeY, gaugeW * Math.max(0, Math.min(1, scaleFrac)), gaugeH);
-      for (const preset of CONFIG.input.scalePresets) {
-        const pf = (preset - CONFIG.input.scaleMin) / (CONFIG.input.scaleMax - CONFIG.input.scaleMin);
+      for (const preset of lcfg.scalePresets) {
+        const pf = Math.max(0, Math.min(1, (preset - lcfg.minScale) / scaleSpan));
         const tx = gaugeX + gaugeW * pf;
         ctx.fillStyle = 'rgba(246, 196, 83, 0.72)';
         ctx.fillRect(tx - 0.5, gaugeY - 2, 1, gaugeH + 4);
@@ -2887,6 +3263,9 @@
     STATES: GAME_STATES,
     STAGES,
     CONFIG,
+    DEFAULT_LINKAGE_CONFIG,
+    PantographModel,
+    PantographRenderer,
     instance: new CryoPantographGame(),
   };
 })();
