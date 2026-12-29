@@ -39,6 +39,15 @@
       previewSegments: 2,       // upcoming segments previewed clearly in gold
       segmentBonusScore: 50,
     },
+    rebound: {
+      requireRebound: true,     // block direct shortcuts; target requires >= 1 bumper bounce
+      maxBounces: 3,            // cap reflections per signal
+      signalSpeed: 640,         // logical playfield px/sec
+      hitTolerancePx: 36,       // forgiving target capture radius after rebound
+      bounceFlashSec: 0.45,     // wall glow duration on impact
+      markerLifeSec: 0.95,      // rebound impact marker lifetime
+      bonusScore: 75,           // bonus for indirect bank-shot lock
+    },
     storageKeyBest: 'cryo_pantograph_best_score_v1',
     storageKeyProgress: 'cryo_pantograph_progress_v1',
     storageKeyMute: 'cryo_pantograph_muted_v1',
@@ -58,6 +67,33 @@
       dim: '#7ca2c0',
     },
   };
+
+  // Single source of truth for angled containment bumper walls & exact unit normals
+  const BUMPER_WALLS = (() => {
+    const raw = [
+      { id: 'UL', x1: 152, y1: 146, x2: 244, y2: 64 },
+      { id: 'UR', x1: 596, y1: 64, x2: 688, y2: 146 },
+      { id: 'LL', x1: 152, y1: 486, x2: 244, y2: 568 },
+      { id: 'LR', x1: 596, y1: 568, x2: 688, y2: 486 },
+    ];
+    const cx = CONFIG.playfield.cx;
+    const cy = CONFIG.playfield.cy;
+    return raw.map((b) => {
+      const dx = b.x2 - b.x1;
+      const dy = b.y2 - b.y1;
+      const len = Math.hypot(dx, dy) || 1;
+      let nx = -dy / len;
+      let ny = dx / len;
+      // Ensure normal strictly points inward toward vault center
+      const midX = (b.x1 + b.x2) * 0.5;
+      const midY = (b.y1 + b.y2) * 0.5;
+      if (nx * (cx - midX) + ny * (cy - midY) < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      return Object.freeze({ ...b, nx, ny, length: len });
+    });
+  })();
 
   const GAME_STATES = Object.freeze({
     TITLE: 'TITLE',
@@ -1360,6 +1396,12 @@
       this.tracePath = this._buildTracePath(STAGES[0]);
       this.traceOnPath = true;
       this.traceDistance = 0;
+
+      // Indirect-rebound signal system (signals must bounce off angled bumpers)
+      this.bumperFlashes = { UL: 0, UR: 0, LL: 0, LR: 0 };
+      this.reboundSignals = [];
+      this.reboundMarkers = [];
+      this.reboundPreview = null;
       this.feedbackText = '';
       this.feedbackColor = CONFIG.colors.cyan;
       this.feedbackTimer = 0;
@@ -1876,6 +1918,10 @@
       this.tracePath = this._buildTracePath(stage);
       this.traceOnPath = true;
       this.traceDistance = 0;
+      this.bumperFlashes = { UL: 0, UR: 0, LL: 0, LR: 0 };
+      this.reboundSignals = [];
+      this.reboundMarkers = [];
+      this.reboundPreview = null;
 
       const firstTarget = this.sequence.find((s) => s.node !== null);
       if (firstTarget) {
@@ -2244,6 +2290,8 @@
         this.combo += 1;
         this.maxCombo = Math.max(this.maxCombo, this.combo);
         this.hits += 1;
+        // Launch an indirect-rebound bank-shot signal toward this lock node
+        this._launchReboundSignal(pos.x, pos.y, best.node);
         // Keep trace path synchronized on rhythm hits too
         const tp = this.tracePath;
         if (tp && tp.activeIndex >= 0) {
@@ -2504,6 +2552,7 @@
       this.rig.update(dt);
       this._syncMiniatureTracePath();
       this._updateTraceProgress();
+      this._updateReboundSystem(dt);
 
       // Check stage completion shortly after final beat
       const lastStep = this.sequence[this.sequence.length - 1];
@@ -2539,6 +2588,7 @@
       this._drawPlayfieldFrame(ctx);
       this._drawVaultScene(ctx);
       this._drawGiantWallTargetPath(ctx);
+      this._drawReboundSystem(ctx);
       this.pantographRenderer.drawWallProjection(ctx, this.rig);
       this._drawVaultMechanism(ctx);
       this.pantographRenderer.draw(ctx, this.rig);
@@ -3310,20 +3360,267 @@
       drawArray(786, -1, 232, 392);
     }
 
-    _drawAngledBumperWalls(ctx) {
-      const bumpers = [
-        // Upper-left angled bumper
-        { x1: 152, y1: 146, x2: 244, y2: 64, nx: 0.67, ny: 0.74 },
-        // Upper-right angled bumper
-        { x1: 596, y1: 64, x2: 688, y2: 146, nx: -0.67, ny: 0.74 },
-        // Lower-left angled bumper
-        { x1: 152, y1: 486, x2: 244, y2: 568, nx: 0.67, ny: -0.74 },
-        // Lower-right angled bumper
-        { x1: 596, y1: 568, x2: 688, y2: 486, nx: -0.67, ny: -0.74 },
-      ];
+    // =========================================================================
+    // INDIRECT-REBOUND MECHANIC (ray/segment reflection off angled bumpers)
+    // =========================================================================
+    _reflectVector(dx, dy, nx, ny) {
+      const dot = dx * nx + dy * ny;
+      const rx = dx - 2 * dot * nx;
+      const ry = dy - 2 * dot * ny;
+      const len = Math.hypot(rx, ry) || 1;
+      return { x: rx / len, y: ry / len };
+    }
 
+    _raySegmentIntersect(ox, oy, dx, dy, seg, minT = 2) {
+      const sx = seg.x2 - seg.x1;
+      const sy = seg.y2 - seg.y1;
+      const denom = dx * sy - dy * sx;
+      if (Math.abs(denom) < 1e-6) return null;
+      const qx = seg.x1 - ox;
+      const qy = seg.y1 - oy;
+      const t = (qx * sy - qy * sx) / denom;
+      const u = (qx * dy - qy * dx) / denom;
+      if (t >= minT && u >= 0 && u <= 1) {
+        return { t, u, x: ox + dx * t, y: oy + dy * t };
+      }
+      return null;
+    }
+
+    _findBestReboundShot(ox, oy, tx, ty) {
+      // Mirror target across each bumper plane to find an exact 1-bounce bank shot
+      let best = null;
+      for (const b of BUMPER_WALLS) {
+        const signedDist = (tx - b.x1) * b.nx + (ty - b.y1) * b.ny;
+        if (signedDist <= 0) continue;
+        const mirrorX = tx - 2 * signedDist * b.nx;
+        const mirrorY = ty - 2 * signedDist * b.ny;
+        const vx = mirrorX - ox;
+        const vy = mirrorY - oy;
+        const vLen = Math.hypot(vx, vy);
+        if (vLen < 1e-4) continue;
+        const dx = vx / vLen;
+        const dy = vy / vLen;
+        const hit = this._raySegmentIntersect(ox, oy, dx, dy, b, 4);
+        if (!hit) continue;
+        const refl = this._reflectVector(dx, dy, b.nx, b.ny);
+        const totalLen = hit.t + Math.hypot(tx - hit.x, ty - hit.y);
+        if (!best || totalLen < best.totalLen) {
+          best = {
+            bumper: b,
+            origin: { x: ox, y: oy },
+            dir: { x: dx, y: dy },
+            bounce: { x: hit.x, y: hit.y },
+            reflDir: refl,
+            target: { x: tx, y: ty },
+            totalLen,
+          };
+        }
+      }
+      return best;
+    }
+
+    _launchReboundSignal(targetX, targetY, targetNode = null) {
+      const origin = this.rig.outputPoint;
+      const shot = this._findBestReboundShot(origin.x, origin.y, targetX, targetY);
+      if (!shot) return false;
+
+      this.reboundSignals.push({
+        x: origin.x,
+        y: origin.y,
+        dx: shot.dir.x,
+        dy: shot.dir.y,
+        speed: CONFIG.rebound.signalSpeed,
+        bounces: 0,
+        lastBumperId: null,
+        targetX,
+        targetY,
+        targetNode,
+        trail: [{ x: origin.x, y: origin.y }],
+        life: 1.8,
+        done: false,
+      });
+      return true;
+    }
+
+    _updateReboundSystem(dt) {
+      // Decay bumper impact flashes
+      for (const key of Object.keys(this.bumperFlashes)) {
+        this.bumperFlashes[key] = Math.max(0, this.bumperFlashes[key] - dt / CONFIG.rebound.bounceFlashSec);
+      }
+
+      // Decay rebound impact markers
+      for (let i = this.reboundMarkers.length - 1; i >= 0; i -= 1) {
+        const m = this.reboundMarkers[i];
+        m.life -= dt;
+        if (m.life <= 0) this.reboundMarkers.splice(i, 1);
+      }
+
+      // Refresh live predicted rebound preview toward active waypoint
+      const tp = this.tracePath;
+      const activeSeg = tp && tp.activeIndex >= 0 ? tp.segments[tp.activeIndex] : null;
+      if (activeSeg) {
+        this.reboundPreview = this._findBestReboundShot(
+          this.rig.outputPoint.x,
+          this.rig.outputPoint.y,
+          activeSeg.to.x,
+          activeSeg.to.y,
+        );
+      } else {
+        this.reboundPreview = null;
+      }
+
+      // Advance active flying rebound signals
+      for (let i = this.reboundSignals.length - 1; i >= 0; i -= 1) {
+        const sig = this.reboundSignals[i];
+        sig.life -= dt;
+        if (sig.life <= 0 || sig.done) {
+          this.reboundSignals.splice(i, 1);
+          continue;
+        }
+
+        const stepDist = sig.speed * dt;
+        let closestHit = null;
+        let hitBumper = null;
+        for (const b of BUMPER_WALLS) {
+          if (b.id === sig.lastBumperId) continue;
+          const hit = this._raySegmentIntersect(sig.x, sig.y, sig.dx, sig.dy, b, 1);
+          if (hit && hit.t <= stepDist && (!closestHit || hit.t < closestHit.t)) {
+            closestHit = hit;
+            hitBumper = b;
+          }
+        }
+
+        if (closestHit && hitBumper) {
+          const refl = this._reflectVector(sig.dx, sig.dy, hitBumper.nx, hitBumper.ny);
+          this.reboundMarkers.push({
+            x: closestHit.x,
+            y: closestHit.y,
+            nx: hitBumper.nx,
+            ny: hitBumper.ny,
+            inX: sig.dx,
+            inY: sig.dy,
+            outX: refl.x,
+            outY: refl.y,
+            bounceNum: sig.bounces + 1,
+            life: CONFIG.rebound.markerLifeSec,
+            maxLife: CONFIG.rebound.markerLifeSec,
+          });
+          this.bumperFlashes[hitBumper.id] = 1;
+          this.particles.spawnBurst(closestHit.x, closestHit.y, CONFIG.colors.cyan, 10);
+          this.particles.spawnRing(closestHit.x, closestHit.y, CONFIG.colors.gold, 8, 42);
+
+          sig.x = closestHit.x + refl.x * 1.5;
+          sig.y = closestHit.y + refl.y * 1.5;
+          sig.dx = refl.x;
+          sig.dy = refl.y;
+          sig.bounces += 1;
+          sig.lastBumperId = hitBumper.id;
+          sig.trail.push({ x: closestHit.x, y: closestHit.y });
+          if (sig.bounces > CONFIG.rebound.maxBounces) {
+            sig.done = true;
+          }
+        } else {
+          sig.x += sig.dx * stepDist;
+          sig.y += sig.dy * stepDist;
+        }
+
+        sig.trail.push({ x: sig.x, y: sig.y });
+        if (sig.trail.length > 16) sig.trail.shift();
+
+        // Check target capture (strictly forbidden without >= 1 rebound when requireRebound is true)
+        const distToTarget = Math.hypot(sig.x - sig.targetX, sig.y - sig.targetY);
+        if (distToTarget <= CONFIG.rebound.hitTolerancePx) {
+          if (!CONFIG.rebound.requireRebound || sig.bounces >= 1) {
+            this.stageScore += CONFIG.rebound.bonusScore;
+            this.particles.spawnRing(sig.targetX, sig.targetY, CONFIG.colors.mint, 12, 62);
+            this._showFeedback(`BANK LOCK ×${sig.bounces}`, CONFIG.colors.mint);
+            sig.done = true;
+          } else {
+            this._showBlockedHint('REBOUND REQUIRED');
+          }
+        }
+
+        // Remove if signal exits playfield bounds
+        if (sig.x < 0 || sig.x > this.playfield.width || sig.y < 0 || sig.y > this.playfield.height) {
+          sig.done = true;
+        }
+      }
+    }
+
+    _drawReboundSystem(ctx) {
       ctx.save();
-      for (const b of bumpers) {
+
+      // 1. Live predicted indirect-rebound bank-shot preview
+      const prev = this.reboundPreview;
+      if (prev && this.state === GAME_STATES.PLAYING) {
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.24)';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([5, 6]);
+        ctx.beginPath();
+        ctx.moveTo(prev.origin.x, prev.origin.y);
+        ctx.lineTo(prev.bounce.x, prev.bounce.y);
+        ctx.stroke();
+
+        ctx.strokeStyle = 'rgba(246, 196, 83, 0.34)';
+        ctx.beginPath();
+        ctx.moveTo(prev.bounce.x, prev.bounce.y);
+        ctx.lineTo(prev.target.x, prev.target.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Preview bounce node diamond on angled bumper
+        ctx.fillStyle = 'rgba(246, 196, 83, 0.65)';
+        ctx.beginPath();
+        ctx.arc(prev.bounce.x, prev.bounce.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 2. Active flying rebound signals + comet trails
+      for (const sig of this.reboundSignals) {
+        if (sig.trail.length > 1) {
+          ctx.strokeStyle = sig.bounces >= 1 ? CONFIG.colors.mint : CONFIG.colors.cyan;
+          ctx.lineWidth = 2.6;
+          ctx.globalAlpha = 0.72;
+          ctx.beginPath();
+          ctx.moveTo(sig.trail[0].x, sig.trail[0].y);
+          for (let i = 1; i < sig.trail.length; i += 1) {
+            ctx.lineTo(sig.trail[i].x, sig.trail[i].y);
+          }
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
+        ctx.fillStyle = sig.bounces >= 1 ? CONFIG.colors.gold : CONFIG.colors.cyan;
+        ctx.beginPath();
+        ctx.arc(sig.x, sig.y, 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 3. Rebound impact markers with exact reflection normal tick & bounce index
+      for (const m of this.reboundMarkers) {
+        const a = Math.max(0, m.life / m.maxLife);
+        ctx.globalAlpha = a;
+        ctx.strokeStyle = CONFIG.colors.gold;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(m.x, m.y);
+        ctx.lineTo(m.x + m.nx * 18, m.y + m.ny * 18);
+        ctx.stroke();
+
+        ctx.fillStyle = CONFIG.colors.gold;
+        ctx.font = `700 9px ${this.monoFont}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`R${m.bounceNum}`, m.x + m.nx * 27, m.y + m.ny * 27);
+        ctx.globalAlpha = 1;
+      }
+
+      ctx.restore();
+    }
+
+    _drawAngledBumperWalls(ctx) {
+      ctx.save();
+      for (const b of BUMPER_WALLS) {
+        const flash = this.bumperFlashes ? this.bumperFlashes[b.id] || 0 : 0;
         const dx = b.x2 - b.x1;
         const dy = b.y2 - b.y1;
         const thickness = 18;
@@ -3332,8 +3629,8 @@
 
         // Corner armored wall body
         ctx.fillStyle = '#0e243a';
-        ctx.strokeStyle = 'rgba(130, 198, 235, 0.28)';
-        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = flash > 0.05 ? `rgba(246, 196, 83, ${0.45 + flash * 0.5})` : 'rgba(130, 198, 235, 0.28)';
+        ctx.lineWidth = 1.6 + flash * 1.4;
         ctx.beginPath();
         ctx.moveTo(b.x1, b.y1);
         ctx.lineTo(b.x2, b.y2);
