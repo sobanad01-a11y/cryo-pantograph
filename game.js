@@ -179,11 +179,12 @@
       code: 'SEAL 02',
       name: 'SPLIT MANIFOLD',
       splitLanes: true,
+      dualTargetWindowSec: 22,
       bpm: 102,
       nodeCount: 5,
       loops: 2,
       pattern: [0, 2, 4, null, 1, 3, null, 4],
-      hint: 'DUAL SPLIT LANES — SHARED PULSE CLOCK & OBJECTIVE',
+      hint: 'DUAL SPLIT LANES — COMPLETE BOTH TARGETS IN TIME',
       linkage: {
         defaultScale: 0.92,
         primaryLinkLen: 1.28,
@@ -1527,6 +1528,8 @@
 
       // Level 2 split-lane cryo manifold state (each lane owns rig, bumpers, trace & hazard)
       this.splitLanes = [];
+      this.dualTargetWindowSec = 0;
+      this.dualTargetTimer = 0;
       this.feedbackText = '';
       this.feedbackColor = CONFIG.colors.cyan;
       this.feedbackTimer = 0;
@@ -2063,6 +2066,8 @@
         doneFlags: {},
       };
       this.splitLanes = stage.splitLanes ? this._buildSplitLanes(stage) : [];
+      this.dualTargetWindowSec = Number.isFinite(stage.dualTargetWindowSec) ? stage.dualTargetWindowSec : 0;
+      this.dualTargetTimer = this.dualTargetWindowSec;
 
       const firstTarget = this.sequence.find((s) => s.node !== null);
       if (firstTarget) {
@@ -2708,14 +2713,27 @@
       this._updateFractureZones(dt);
       if (this.splitLanes.length > 0) {
         this._updateSplitLanes(dt);
+        if (this.dualTargetWindowSec > 0 && this.state === GAME_STATES.PLAYING) {
+          this.dualTargetTimer = Math.max(0, this.dualTargetTimer - dt);
+        }
       }
 
-      // Check stage completion only when the required blueprint path is fully traced
+      // Check stage completion only when required target(s) are fully traced
       const tp = this.tracePath;
       const pathFullyTraced = !tp || tp.segments.length === 0 || tp.completedCount >= tp.segments.length;
+      const bothSplitTargetsDone =
+        this.splitLanes.length > 0 && this.splitLanes.every((l) => l.trace.completed >= l.trace.total);
       const lastStep = this.sequence[this.sequence.length - 1];
       if (this.state === GAME_STATES.PLAYING) {
-        if (this.tutorialRoom && this.tutorialRoom.active) {
+        if (this.splitLanes.length > 0) {
+          if (bothSplitTargetsDone) {
+            this._completeStage();
+          } else if (this.dualTargetWindowSec > 0 && this.dualTargetTimer <= 0) {
+            this._showFeedback('DUAL WINDOW EXPIRED', CONFIG.colors.coral);
+            this.stability = 0;
+            this._checkLockout();
+          }
+        } else if (this.tutorialRoom && this.tutorialRoom.active) {
           if (pathFullyTraced) {
             this._completeStage();
           } else if (lastStep && this.songTime > lastStep.time + this.beatSec * 0.85 && this.feedbackTimer <= 0) {
@@ -4477,10 +4495,14 @@
         lane.rig.setTarget(a.x + (b.x - a.x) * blend, a.y + (b.y - a.y) * blend);
         lane.rig.update(dt);
 
-        // Track independent per-lane trace progress
+        // Track independent per-lane trace progress monotonically
         if (this.tracePath && this.tracePath.segments.length > 0) {
           lane.trace.progress = Math.min(1, blend);
-          lane.trace.completed = Math.min(lane.trace.total, Math.floor((this.tracePath.completedCount / this.tracePath.segments.length) * lane.trace.total));
+          const derived = Math.min(
+            lane.trace.total,
+            Math.floor((this.tracePath.completedCount / this.tracePath.segments.length) * lane.trace.total),
+          );
+          lane.trace.completed = Math.max(lane.trace.completed, derived);
         }
       }
     }
@@ -4672,6 +4694,34 @@
         const tx = gaugeX + gaugeW * pf;
         ctx.fillStyle = 'rgba(246, 196, 83, 0.72)';
         ctx.fillRect(tx - 0.5, gaugeY - 2, 1, gaugeH + 4);
+      }
+
+      // Separate progress indicators for simultaneous dual giant-wall targets (Level 2)
+      if (this.splitLanes.length === 2) {
+        const barW = 74;
+        const barH = 5;
+        const baseX = (this.playfield.width - (barW * 2 + 66)) * 0.5;
+        const baseY = 18;
+        ctx.textAlign = 'left';
+        ctx.font = `700 8.5px ${this.monoFont}`;
+
+        this.splitLanes.forEach((lane, idx) => {
+          const lx = baseX + idx * (barW + 66);
+          const frac = Math.max(0, Math.min(1, lane.trace.completed / Math.max(1, lane.trace.total)));
+          const pct = Math.round(frac * 100);
+          ctx.fillStyle = frac >= 1 ? CONFIG.colors.mint : lane.color;
+          ctx.fillText(`TGT ${idx === 0 ? 'A' : 'B'} ${pct}%`, lx, baseY);
+          ctx.fillStyle = 'rgba(156, 216, 245, 0.16)';
+          ctx.fillRect(lx, baseY + 12, barW, barH);
+          ctx.fillStyle = frac >= 1 ? CONFIG.colors.mint : lane.color;
+          ctx.fillRect(lx, baseY + 12, barW * frac, barH);
+        });
+
+        // Shared timing window countdown
+        ctx.textAlign = 'center';
+        ctx.fillStyle = this.dualTargetTimer < 5 ? CONFIG.colors.coral : CONFIG.colors.gold;
+        ctx.font = `700 10px ${this.monoFont}`;
+        ctx.fillText(`${this.dualTargetTimer.toFixed(1)}s`, this.playfield.width * 0.5, baseY + 6);
       }
 
       // Live notice when an invalid simultaneous command is rejected
