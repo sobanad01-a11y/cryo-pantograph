@@ -1502,6 +1502,10 @@
       this.perfects = 0;
       this.misses = 0;
       this.totalTargets = 0;
+      this.fractureBreaches = 0;
+      this.stageElapsedSec = 0;
+      this._stageScoreAwarded = false;
+      this.lastResultSummary = null;
 
       // Rhythm timeline
       this.elapsed = 0;
@@ -2038,6 +2042,10 @@
       this.hits = 0;
       this.perfects = 0;
       this.misses = 0;
+      this.fractureBreaches = 0;
+      this.stageElapsedSec = 0;
+      this._stageScoreAwarded = false;
+      this.lastResultSummary = null;
       this.feedbackTimer = 0;
       this.beatPulse = 0;
       this.pulseCooldown = 0;
@@ -2509,22 +2517,62 @@
     }
 
     _completeStage() {
+      // Strict guard: never award completion bonuses or accumulate totalScore twice
+      if (this._stageScoreAwarded || this.state === GAME_STATES.LEVEL_COMPLETE) return;
+      this._stageScoreAwarded = true;
+
+      const stage = this._currentStage();
+      const beatAccuracy = this.totalTargets > 0 ? this.hits / this.totalTargets : 1;
+      const onBeatRatio = this.totalTargets > 0 ? this.perfects / this.totalTargets : 1;
+      const tp = this.tracePath;
+      const traceRatio = tp && tp.segments.length > 0 ? tp.completedCount / tp.segments.length : 1;
+
+      // Component bonuses: trace accuracy, on-beat actions, completion time, fracture avoidance
+      const traceBonus = Math.round(traceRatio * 400);
+      const onBeatBonus = Math.round(onBeatRatio * 350);
+      const parTimeSec = Math.max(8, this.sequence.length * this.beatSec);
+      const timeBonus = Math.max(0, Math.round((1 - Math.min(1, this.stageElapsedSec / (parTimeSec * 1.5))) * 300));
+      const fractureBonus = Math.max(0, 250 - this.fractureBreaches * 75);
+
+      const completionBonus = traceBonus + onBeatBonus + timeBonus + fractureBonus;
+      this.stageScore += completionBonus;
       this.totalScore += this.stageScore;
       this._saveBestScore(this.totalScore);
       this.audio.playStageClear();
 
-      const accuracy = this.totalTargets > 0 ? Math.round((this.hits / this.totalTargets) * 100) : 100;
-      const stage = this._currentStage();
+      const accuracy = Math.round(((beatAccuracy * 0.55) + (traceRatio * 0.45)) * 100);
+      const rating =
+        accuracy >= 92 && this.fractureBreaches === 0
+          ? 'S'
+          : accuracy >= 80
+            ? 'A'
+            : accuracy >= 65
+              ? 'B'
+              : 'C';
+
+      this.lastResultSummary = {
+        stageId: stage.id,
+        accuracy,
+        rating,
+        traceBonus,
+        onBeatBonus,
+        timeBonus,
+        fractureBonus,
+        fractureBreaches: this.fractureBreaches,
+        completionTimeSec: Number(this.stageElapsedSec.toFixed(1)),
+        totalScore: this.totalScore,
+      };
+
       this._saveStageProgress(stage.id, this.stageScore, accuracy);
       this._refreshLevelSelect();
 
       const isFinal = this.stageIndex + 1 >= STAGES.length;
-
-      this.ui.clearEyebrow.textContent = isFinal ? 'VAULT CALIBRATION COMPLETE' : `${stage.code} CLEARED`;
-      this.ui.clearTitle.textContent = isFinal ? 'CRYO VAULT OPEN' : 'LEVEL COMPLETE';
+      this.ui.clearEyebrow.textContent =
+        `${stage.code} CLEARED • ${this.stageElapsedSec.toFixed(1)}s • ${this.fractureBreaches} BREACH${this.fractureBreaches === 1 ? '' : 'ES'}`;
+      this.ui.clearTitle.textContent = isFinal ? `VAULT OPEN • RANK ${rating}` : `RANK ${rating} CLEAR`;
       this.ui.nextStageBtn.textContent = isFinal ? 'NEW CYCLE' : 'NEXT SEAL';
       this.ui.clearScore.textContent = String(this.totalScore);
-      this.ui.clearAccuracy.textContent = `${accuracy}%`;
+      this.ui.clearAccuracy.textContent = `${accuracy}% (${rating})`;
       this.ui.clearCombo.textContent = String(this.maxCombo);
       this._setState(GAME_STATES.LEVEL_COMPLETE);
     }
@@ -2614,6 +2662,7 @@
       const stage = this._currentStage();
       const beatTick = this.beatClock.advance(dt);
       this.songTime = this.beatClock.elapsedSec;
+      this.stageElapsedSec += dt;
       this.dialRotation += dt * 0.04;
 
       // Deterministic beat indicator pulse derived strictly from elapsed time
@@ -2907,6 +2956,7 @@
           const dist = Math.hypot(tip.x - z.x, tip.y - z.y);
           if (dist <= z.r * fcfg.hitRadiusScale) {
             z.hitCooldown = fcfg.hitCooldownSec;
+            this.fractureBreaches += 1;
             this.combo = 0;
             this.stability = Math.max(0, this.stability - fcfg.stabilityPenalty);
             this.particles.spawnRing(z.x, z.y, CONFIG.colors.coral, 12, z.r + 18);
