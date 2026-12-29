@@ -29,7 +29,7 @@
       </div>
     </header>
 
-    <!-- Screen state overlay (Title / Paused / Stage Clear / Lockout / All Clear) -->
+    <!-- Screen state overlay (Title / Level Select / Tutorial / Paused / Level Complete / Game Over) -->
     <section id="overlay" class="overlay" aria-live="polite">
       <div id="titlePanel" class="panel">
         <p class="eyebrow">SECTOR 04 // SEAL CALIBRATION</p>
@@ -44,10 +44,70 @@
           <span class="key-chip"><kbd>R</kbd> Retry</span>
           <span class="key-chip"><kbd>M</kbd> Mute</span>
         </div>
-        <button id="startBtn" class="primary-btn" type="button">
-          ENGAGE SEAL
-        </button>
+        <div class="menu-stack">
+          <button id="startBtn" class="primary-btn" type="button">
+            PLAY
+          </button>
+          <div class="panel-actions compact">
+            <button id="levelSelectBtn" class="secondary-btn" type="button">
+              LEVEL SELECT
+            </button>
+            <button id="tutorialBtn" class="secondary-btn" type="button">
+              TUTORIAL
+            </button>
+          </div>
+        </div>
         <p id="bestScoreText" class="meta-line">BEST SCORE 000000</p>
+      </div>
+
+      <div id="levelSelectPanel" class="panel panel-wide hidden">
+        <p class="eyebrow">SECTOR 04 // SEAL DIRECTORY</p>
+        <h2 class="panel-title">LEVEL SELECT</h2>
+        <p class="subtitle">Choose any cryogenic seal to calibrate. Higher seals run faster with more lock nodes.</p>
+        <div id="levelGrid" class="level-grid" role="list" aria-label="Available seals"></div>
+        <div class="panel-actions">
+          <button id="levelTutorialBtn" class="secondary-btn" type="button">TUTORIAL</button>
+          <button id="levelBackBtn" class="ghost-btn" type="button">MAIN MENU</button>
+        </div>
+      </div>
+
+      <div id="tutorialPanel" class="panel panel-wide hidden">
+        <p class="eyebrow">FIELD BRIEFING // CALIBRATION</p>
+        <h2 class="panel-title">HOW TO PLAY</h2>
+        <ol class="tutorial-list">
+          <li class="tutorial-step">
+            <span class="step-num">01</span>
+            <div>
+              <strong>Track the Contracting Ring</strong>
+              <p>The articulated cryo-stylus automatically aims at the next lit lock node as its timing ring shrinks.</p>
+            </div>
+          </li>
+          <li class="tutorial-step">
+            <span class="step-num">02</span>
+            <div>
+              <strong>Strike on Beat, Hold on Rests</strong>
+              <p>Press <kbd>SPACE</kbd>, <kbd>ENTER</kbd>, or tap when the ring aligns. Hollow dots on the timeline are rests &mdash; stay silent.</p>
+            </div>
+          </li>
+          <li class="tutorial-step">
+            <span class="step-num">03</span>
+            <div>
+              <strong>Protect Chamber Stability</strong>
+              <p><code>PERFECT</code> hits boost combo multiplier and restore stability. Missed pulses or stray taps drain stability toward lockout.</p>
+            </div>
+          </li>
+        </ol>
+        <div class="key-strip" aria-label="Controls legend">
+          <span class="key-chip"><kbd>SPACE</kbd> / <kbd>Z</kbd> / <kbd>X</kbd> / <kbd>J</kbd> / <kbd>F</kbd> Pulse</span>
+          <span class="key-chip"><kbd>P</kbd> / <kbd>ESC</kbd> Pause</span>
+          <span class="key-chip"><kbd>R</kbd> Retry</span>
+          <span class="key-chip"><kbd>M</kbd> Mute</span>
+        </div>
+        <div class="panel-actions">
+          <button id="tutorialPlayBtn" class="primary-btn" type="button">START SEAL 01</button>
+          <button id="tutorialLevelsBtn" class="secondary-btn" type="button">LEVEL SELECT</button>
+          <button id="tutorialBackBtn" class="ghost-btn" type="button">MAIN MENU</button>
+        </div>
       </div>
 
       <div id="pausePanel" class="panel hidden">
@@ -57,7 +117,8 @@
         <div class="panel-actions">
           <button id="resumeBtn" class="primary-btn" type="button">RESUME</button>
           <button id="pauseRestartBtn" class="secondary-btn" type="button">RESTART SEAL</button>
-          <button id="pauseTitleBtn" class="ghost-btn" type="button">MAIN SHELL</button>
+          <button id="pauseLevelsBtn" class="secondary-btn" type="button">LEVEL SELECT</button>
+          <button id="pauseTitleBtn" class="ghost-btn" type="button">MAIN MENU</button>
         </div>
       </div>
 
@@ -81,6 +142,8 @@
         <div class="panel-actions">
           <button id="nextStageBtn" class="primary-btn" type="button">NEXT SEAL</button>
           <button id="replayStageBtn" class="secondary-btn" type="button">REPLAY</button>
+          <button id="clearLevelsBtn" class="secondary-btn" type="button">LEVEL SELECT</button>
+          <button id="clearTitleBtn" class="ghost-btn" type="button">MAIN MENU</button>
         </div>
       </div>
 
@@ -104,7 +167,8 @@
         </div>
         <div class="panel-actions">
           <button id="retryFailBtn" class="primary-btn" type="button">RECALIBRATE</button>
-          <button id="failTitleBtn" class="secondary-btn" type="button">MAIN SHELL</button>
+          <button id="failLevelsBtn" class="secondary-btn" type="button">LEVEL SELECT</button>
+          <button id="failTitleBtn" class="ghost-btn" type="button">MAIN MENU</button>
         </div>
       </div>
     </section>
