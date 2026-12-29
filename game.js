@@ -32,6 +32,13 @@
       pulseCooldownSec: 0.08,
       manualReturnSec: 2.4,
     },
+    trace: {
+      segmentTolerancePx: 38,   // forgiving lateral distance along giant wall path
+      waypointTolerancePx: 42,  // snap radius around each target waypoint
+      completeProgress: 0.92,   // auto-finish segment once >= 92% traced on path
+      previewSegments: 2,       // upcoming segments previewed clearly in gold
+      segmentBonusScore: 50,
+    },
     storageKeyBest: 'cryo_pantograph_best_score_v1',
     storageKeyProgress: 'cryo_pantograph_progress_v1',
     storageKeyMute: 'cryo_pantograph_muted_v1',
@@ -906,16 +913,7 @@
       ];
 
       // Miniature tracing source point normalized from exact input pin I -> BP-02 panel
-      const mp = cfg.miniPanel;
-      const normX = Math.max(0, Math.min(1, (I.x - anchor.x) / Math.max(1, maxReach * f)));
-      const normY = Math.max(0, Math.min(1, 0.8 + (I.y - anchor.y) / Math.max(1, maxReach * f)));
-      this.miniatureTracePoint = {
-        x: mp.x + normX * mp.w,
-        y: mp.y + normY * mp.h,
-        normX,
-        normY,
-        panel: { ...mp },
-      };
+      this.miniatureTracePoint = this.mapInputToMiniPanel(I.x, I.y, this.scaleRatio);
 
       // True projected giant-wall output point directly reflects O = A + M*(I - A)
       const side = O.x >= this.cx ? 'RIGHT' : 'LEFT';
@@ -930,6 +928,24 @@
         wallX,
         reach: lenOA,
         withinPlayfield,
+      };
+    }
+
+    mapInputToMiniPanel(ix, iy, scaleRatio = this.scaleRatio) {
+      const cfg = this.config;
+      const anchor = this._getAnchorPos();
+      const { maxReach } = this._getReachEnvelope();
+      const { subdivisionRatio: f } = this._computeMagnification(scaleRatio);
+      const mp = cfg.miniPanel;
+      const span = Math.max(1, maxReach * f);
+      const normX = Math.max(0, Math.min(1, (ix - anchor.x) / span));
+      const normY = Math.max(0, Math.min(1, 0.8 + (iy - anchor.y) / span));
+      return {
+        x: mp.x + normX * mp.w,
+        y: mp.y + normY * mp.h,
+        normX,
+        normY,
+        panel: { ...mp },
       };
     }
 
@@ -1048,15 +1064,15 @@
       ctx.restore();
     }
 
-    drawMiniatureTrace(ctx, model) {
+    drawMiniatureTrace(ctx, model, tracePath = null) {
       const mt = model.miniatureTracePoint;
       if (!mt) return;
       const p = mt.panel;
 
       ctx.save();
       // Miniature drafting trace box
-      ctx.fillStyle = 'rgba(4, 14, 26, 0.58)';
-      ctx.strokeStyle = 'rgba(94, 210, 245, 0.24)';
+      ctx.fillStyle = 'rgba(4, 14, 26, 0.64)';
+      ctx.strokeStyle = 'rgba(94, 210, 245, 0.28)';
       ctx.lineWidth = 0.9;
       ctx.fillRect(p.x, p.y, p.w, p.h);
       ctx.strokeRect(p.x, p.y, p.w, p.h);
@@ -1070,10 +1086,79 @@
       ctx.lineTo(p.x + p.w - 2, p.y + p.h * 0.5);
       ctx.stroke();
 
+      // Synchronized miniature blueprint pattern matching giant wall target path
+      if (tracePath && tracePath.segments && tracePath.segments.length > 0) {
+        const segs = tracePath.segments;
+        const activeIdx = tracePath.activeIndex;
+
+        // Faint full blueprint pattern
+        ctx.strokeStyle = 'rgba(94, 210, 245, 0.24)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath();
+        for (const seg of segs) {
+          ctx.moveTo(seg.miniFrom.x, seg.miniFrom.y);
+          ctx.lineTo(seg.miniTo.x, seg.miniTo.y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Completed miniature segments (mint)
+        ctx.strokeStyle = 'rgba(94, 242, 184, 0.78)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        for (const seg of segs) {
+          if (!seg.completed) continue;
+          ctx.moveTo(seg.miniFrom.x, seg.miniFrom.y);
+          ctx.lineTo(seg.miniTo.x, seg.miniTo.y);
+        }
+        ctx.stroke();
+
+        // Next segment preview (gold dashed)
+        const nextSeg = activeIdx >= 0 && activeIdx + 1 < segs.length ? segs[activeIdx + 1] : null;
+        if (nextSeg) {
+          ctx.strokeStyle = 'rgba(246, 196, 83, 0.68)';
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([2.5, 2]);
+          ctx.beginPath();
+          ctx.moveTo(nextSeg.miniFrom.x, nextSeg.miniFrom.y);
+          ctx.lineTo(nextSeg.miniTo.x, nextSeg.miniTo.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // Active miniature segment & progress fill
+        const activeSeg = activeIdx >= 0 && activeIdx < segs.length ? segs[activeIdx] : null;
+        if (activeSeg) {
+          ctx.strokeStyle = 'rgba(94, 231, 255, 0.55)';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(activeSeg.miniFrom.x, activeSeg.miniFrom.y);
+          ctx.lineTo(activeSeg.miniTo.x, activeSeg.miniTo.y);
+          ctx.stroke();
+
+          if (activeSeg.progress > 0) {
+            const px = activeSeg.miniFrom.x + (activeSeg.miniTo.x - activeSeg.miniFrom.x) * activeSeg.progress;
+            const py = activeSeg.miniFrom.y + (activeSeg.miniTo.y - activeSeg.miniFrom.y) * activeSeg.progress;
+            ctx.strokeStyle = CONFIG.colors.gold;
+            ctx.lineWidth = 1.9;
+            ctx.beginPath();
+            ctx.moveTo(activeSeg.miniFrom.x, activeSeg.miniFrom.y);
+            ctx.lineTo(px, py);
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = CONFIG.colors.cyan;
+          ctx.beginPath();
+          ctx.arc(activeSeg.miniTo.x, activeSeg.miniTo.y, 1.9, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
       // Historical trace path
       if (model.tracingHistory.length > 1) {
-        ctx.strokeStyle = 'rgba(94, 231, 255, 0.52)';
-        ctx.lineWidth = 1.1;
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.42)';
+        ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(model.tracingHistory[0].x, model.tracingHistory[0].y);
         for (let i = 1; i < model.tracingHistory.length; i += 1) {
@@ -1272,6 +1357,9 @@
       this.beatSec = 60 / 90;
       this.lastBeatIndex = -999;
       this.sequence = []; // { beatIndex, node, judged, result }
+      this.tracePath = this._buildTracePath(STAGES[0]);
+      this.traceOnPath = true;
+      this.traceDistance = 0;
       this.feedbackText = '';
       this.feedbackColor = CONFIG.colors.cyan;
       this.feedbackTimer = 0;
@@ -1785,6 +1873,9 @@
       this.rig.configure(stage.linkage, this.playfield);
       this.pantographScale = this.rig.scaleRatio;
       this.rig.setManualReticle(false);
+      this.tracePath = this._buildTracePath(stage);
+      this.traceOnPath = true;
+      this.traceDistance = 0;
 
       const firstTarget = this.sequence.find((s) => s.node !== null);
       if (firstTarget) {
@@ -1974,6 +2065,143 @@
       }
     }
 
+    _buildTracePath(stage) {
+      if (!stage) return { segments: [], waypoints: [], activeIndex: -1, completedCount: 0 };
+      const targetNodes = Array.isArray(stage.pathWaypoints) && stage.pathWaypoints.length >= 2
+        ? stage.pathWaypoints
+        : stage.pattern.filter((n) => n !== null);
+
+      const waypoints = targetNodes.map((nodeIdx, i) => {
+        const pos = this._getNodePos(nodeIdx, stage.nodeCount);
+        const inp = this.rig.outputToInput(pos.x, pos.y, this.rig.scaleRatio);
+        const mini = this.rig.mapInputToMiniPanel(inp.x, inp.y, this.rig.scaleRatio);
+        return { index: i, node: nodeIdx, x: pos.x, y: pos.y, miniX: mini.x, miniY: mini.y };
+      });
+
+      const segments = [];
+      for (let i = 0; i < waypoints.length - 1; i += 1) {
+        const from = waypoints[i];
+        const to = waypoints[i + 1];
+        segments.push({
+          index: i,
+          from: { x: from.x, y: from.y, node: from.node },
+          to: { x: to.x, y: to.y, node: to.node },
+          miniFrom: { x: from.miniX, y: from.miniY },
+          miniTo: { x: to.miniX, y: to.miniY },
+          length: Math.hypot(to.x - from.x, to.y - from.y),
+          progress: 0,
+          completed: false,
+          beatMatchIndex: i + 1,
+        });
+      }
+
+      return {
+        segments,
+        waypoints,
+        activeIndex: segments.length > 0 ? 0 : -1,
+        completedCount: 0,
+      };
+    }
+
+    _syncMiniatureTracePath() {
+      if (!this.tracePath || !this.tracePath.waypoints.length) return;
+      for (const wp of this.tracePath.waypoints) {
+        const inp = this.rig.outputToInput(wp.x, wp.y, this.rig.scaleRatio);
+        const mini = this.rig.mapInputToMiniPanel(inp.x, inp.y, this.rig.scaleRatio);
+        wp.miniX = mini.x;
+        wp.miniY = mini.y;
+      }
+      for (const seg of this.tracePath.segments) {
+        const fromWp = this.tracePath.waypoints[seg.index];
+        const toWp = this.tracePath.waypoints[seg.index + 1];
+        if (fromWp && toWp) {
+          seg.miniFrom = { x: fromWp.miniX, y: fromWp.miniY };
+          seg.miniTo = { x: toWp.miniX, y: toWp.miniY };
+        }
+      }
+    }
+
+    _projectPointToSegment(px, py, ax, ay, bx, by) {
+      const abx = bx - ax;
+      const aby = by - ay;
+      const lenSq = abx * abx + aby * aby;
+      if (lenSq < 1e-6) {
+        return { t: 1, dist: Math.hypot(px - ax, py - ay), x: ax, y: ay };
+      }
+      const rawT = ((px - ax) * abx + (py - ay) * aby) / lenSq;
+      const t = Math.max(0, Math.min(1, rawT));
+      const projX = ax + abx * t;
+      const projY = ay + aby * t;
+      return { t, dist: Math.hypot(px - projX, py - projY), x: projX, y: projY };
+    }
+
+    _completeActiveSegment(awardBonus = false) {
+      const tp = this.tracePath;
+      if (!tp || tp.activeIndex < 0 || tp.activeIndex >= tp.segments.length) return;
+      const seg = tp.segments[tp.activeIndex];
+      if (!seg.completed) {
+        seg.completed = true;
+        seg.progress = 1;
+        tp.completedCount += 1;
+        if (awardBonus) {
+          this.stageScore += CONFIG.trace.segmentBonusScore;
+          this.particles.spawnBurst(seg.to.x, seg.to.y, CONFIG.colors.mint, 8);
+        }
+      }
+      const nextIdx = tp.segments.findIndex((s) => !s.completed);
+      tp.activeIndex = nextIdx;
+    }
+
+    _updateTraceProgress() {
+      const tp = this.tracePath;
+      if (!tp || tp.activeIndex < 0 || tp.activeIndex >= tp.segments.length) {
+        this.traceOnPath = true;
+        this.traceDistance = 0;
+        return;
+      }
+      const seg = tp.segments[tp.activeIndex];
+      const tip = this.rig.outputPoint;
+      const proj = this._projectPointToSegment(tip.x, tip.y, seg.from.x, seg.from.y, seg.to.x, seg.to.y);
+      const distToEnd = Math.hypot(tip.x - seg.to.x, tip.y - seg.to.y);
+
+      this.traceDistance = proj.dist;
+      this.traceOnPath = proj.dist <= CONFIG.trace.segmentTolerancePx || distToEnd <= CONFIG.trace.waypointTolerancePx;
+
+      if (this.manualSteerActive && this.traceOnPath) {
+        // Forgiving monotonic progress along segment when within tolerance corridor
+        if (proj.t > seg.progress) {
+          seg.progress = proj.t;
+        }
+        if (distToEnd <= CONFIG.trace.waypointTolerancePx || seg.progress >= CONFIG.trace.completeProgress) {
+          this._completeActiveSegment(true);
+        }
+      }
+    }
+
+    getTraceSummary() {
+      const tp = this.tracePath;
+      const total = tp ? tp.segments.length : 0;
+      const completed = tp ? tp.completedCount : 0;
+      const activeSeg = tp && tp.activeIndex >= 0 ? tp.segments[tp.activeIndex] : null;
+      const activeProgress = activeSeg ? activeSeg.progress : 0;
+      const nextSegment = tp && tp.activeIndex >= 0 && tp.activeIndex + 1 < total
+        ? tp.segments[tp.activeIndex + 1]
+        : null;
+      const percent = total > 0 ? Math.min(100, Math.round(((completed + activeProgress) / total) * 100)) : 100;
+      return {
+        completed,
+        total,
+        percent,
+        activeIndex: tp ? tp.activeIndex : -1,
+        onPath: this.traceOnPath,
+        distance: this.traceDistance,
+        tolerancePx: CONFIG.trace.segmentTolerancePx,
+        waypointTolerancePx: CONFIG.trace.waypointTolerancePx,
+        activeProgress,
+        nextSegment,
+      };
+    }
+
     _showFeedback(text, color) {
       this.feedbackText = text;
       this.feedbackColor = color;
@@ -2016,6 +2244,14 @@
         this.combo += 1;
         this.maxCombo = Math.max(this.maxCombo, this.combo);
         this.hits += 1;
+        // Keep trace path synchronized on rhythm hits too
+        const tp = this.tracePath;
+        if (tp && tp.activeIndex >= 0) {
+          const activeSeg = tp.segments[tp.activeIndex];
+          if (activeSeg && activeSeg.to.node === best.node) {
+            this._completeActiveSegment(false);
+          }
+        }
 
         const multiplier = 1 + Math.min(3, Math.floor(this.combo / 4) * 0.5);
         if (bestDelta <= CONFIG.perfectWindowSec) {
@@ -2266,6 +2502,8 @@
       }
 
       this.rig.update(dt);
+      this._syncMiniatureTracePath();
+      this._updateTraceProgress();
 
       // Check stage completion shortly after final beat
       const lastStep = this.sequence[this.sequence.length - 1];
@@ -2300,6 +2538,7 @@
 
       this._drawPlayfieldFrame(ctx);
       this._drawVaultScene(ctx);
+      this._drawGiantWallTargetPath(ctx);
       this.pantographRenderer.drawWallProjection(ctx, this.rig);
       this._drawVaultMechanism(ctx);
       this.pantographRenderer.draw(ctx, this.rig);
@@ -2860,15 +3099,16 @@
         const h = 118;
         drawPanelFrame(x, y, w, h, 'BP-02 // ARM', CONFIG.colors.gold);
 
-        // Live miniature tracing source point & trail directly from PantographModel
-        this.pantographRenderer.drawMiniatureTrace(ctx, this.rig);
+        // Live miniature tracing source point, matching blueprint pattern & trail
+        this.pantographRenderer.drawMiniatureTrace(ctx, this.rig, this.tracePath);
 
+        const traceSummary = this.getTraceSummary();
         ctx.save();
         ctx.fillStyle = 'rgba(156, 216, 245, 0.56)';
         ctx.font = `600 7px ${this.monoFont}`;
         ctx.fillText(`MAG ${this.rig.transformDiagnostics.magnification.toFixed(2)}×`, x + 64, y + 36);
         ctx.fillStyle = 'rgba(246, 196, 83, 0.55)';
-        ctx.fillText(`${this.inputSource} • ${this.rig.scaleRatio.toFixed(2)}`, x + 64, y + 48);
+        ctx.fillText(`TR ${traceSummary.percent}%`, x + 64, y + 48);
         ctx.fillStyle = this.rig.transformDiagnostics.isStable
           ? 'rgba(94, 242, 184, 0.5)'
           : 'rgba(255, 107, 107, 0.68)';
@@ -3328,6 +3568,131 @@
       }
     }
 
+    _drawGiantWallTargetPath(ctx) {
+      const tp = this.tracePath;
+      if (!tp || !tp.segments.length) return;
+
+      const segs = tp.segments;
+      const activeIdx = tp.activeIndex;
+      const tol = CONFIG.trace.segmentTolerancePx;
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      // 1. Faint blueprint outline for all remaining upcoming segments
+      ctx.strokeStyle = 'rgba(94, 210, 245, 0.16)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 6]);
+      ctx.beginPath();
+      for (const seg of segs) {
+        if (seg.completed) continue;
+        ctx.moveTo(seg.from.x, seg.from.y);
+        ctx.lineTo(seg.to.x, seg.to.y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 2. Completed segments (solid glowing mint)
+      ctx.strokeStyle = 'rgba(94, 242, 184, 0.48)';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      for (const seg of segs) {
+        if (!seg.completed) continue;
+        ctx.moveTo(seg.from.x, seg.from.y);
+        ctx.lineTo(seg.to.x, seg.to.y);
+      }
+      ctx.stroke();
+
+      // 3. Clear preview of the next upcoming segments (gold dashed + arrow chevron)
+      const previewEnd = Math.min(segs.length, (activeIdx >= 0 ? activeIdx + 1 : 0) + CONFIG.trace.previewSegments);
+      if (activeIdx >= 0 && activeIdx + 1 < previewEnd) {
+        for (let i = activeIdx + 1; i < previewEnd; i += 1) {
+          const nseg = segs[i];
+          const fade = i === activeIdx + 1 ? 0.62 : 0.34;
+          ctx.strokeStyle = `rgba(246, 196, 83, ${fade})`;
+          ctx.lineWidth = i === activeIdx + 1 ? 2.6 : 1.8;
+          ctx.setLineDash([7, 6]);
+          ctx.beginPath();
+          ctx.moveTo(nseg.from.x, nseg.from.y);
+          ctx.lineTo(nseg.to.x, nseg.to.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Directional preview chevron at midpoint of next segment
+          const mx = (nseg.from.x + nseg.to.x) * 0.5;
+          const my = (nseg.from.y + nseg.to.y) * 0.5;
+          const ang = Math.atan2(nseg.to.y - nseg.from.y, nseg.to.x - nseg.from.x);
+          const sz = i === activeIdx + 1 ? 6 : 4.5;
+          ctx.save();
+          ctx.translate(mx, my);
+          ctx.rotate(ang);
+          ctx.strokeStyle = `rgba(246, 196, 83, ${Math.min(0.85, fade + 0.15)})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(-sz, -sz * 0.7);
+          ctx.lineTo(sz * 0.6, 0);
+          ctx.lineTo(-sz, sz * 0.7);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // 4. Current active segment: forgiving tolerance corridor + live progress fill
+      const activeSeg = activeIdx >= 0 && activeIdx < segs.length ? segs[activeIdx] : null;
+      if (activeSeg) {
+        // Translucent tolerance band visualizing the forgiving trace zone
+        ctx.strokeStyle = this.traceOnPath
+          ? 'rgba(94, 231, 255, 0.065)'
+          : 'rgba(255, 107, 107, 0.065)';
+        ctx.lineWidth = tol * 2;
+        ctx.beginPath();
+        ctx.moveTo(activeSeg.from.x, activeSeg.from.y);
+        ctx.lineTo(activeSeg.to.x, activeSeg.to.y);
+        ctx.stroke();
+
+        // Active guide rail
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.42)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(activeSeg.from.x, activeSeg.from.y);
+        ctx.lineTo(activeSeg.to.x, activeSeg.to.y);
+        ctx.stroke();
+
+        // Solid progress fill along traced fraction
+        if (activeSeg.progress > 0) {
+          const px = activeSeg.from.x + (activeSeg.to.x - activeSeg.from.x) * activeSeg.progress;
+          const py = activeSeg.from.y + (activeSeg.to.y - activeSeg.from.y) * activeSeg.progress;
+          ctx.strokeStyle = CONFIG.colors.gold;
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.moveTo(activeSeg.from.x, activeSeg.from.y);
+          ctx.lineTo(px, py);
+          ctx.stroke();
+        }
+
+        // Animated preview guide dot gliding from start -> target along active segment
+        const pulseT = (this.elapsed * 0.85) % 1;
+        const gx = activeSeg.from.x + (activeSeg.to.x - activeSeg.from.x) * pulseT;
+        const gy = activeSeg.from.y + (activeSeg.to.y - activeSeg.from.y) * pulseT;
+        ctx.fillStyle = 'rgba(94, 231, 255, 0.72)';
+        ctx.beginPath();
+        ctx.arc(gx, gy, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Faint target snap-tolerance ring around destination waypoint
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.22)';
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.arc(activeSeg.to.x, activeSeg.to.y, CONFIG.trace.waypointTolerancePx, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      ctx.restore();
+    }
+
     _drawHud(ctx) {
       const stage = this._currentStage();
       const padX = 24;
@@ -3340,7 +3705,8 @@
 
       ctx.font = '600 11px monospace';
       ctx.fillStyle = CONFIG.colors.dim;
-      ctx.fillText(`${stage.bpm} BPM  •  STABILITY ${Math.round(this.stability)}%`, padX, 34);
+      const tr = this.getTraceSummary();
+      ctx.fillText(`${stage.bpm} BPM  •  STABILITY ${Math.round(this.stability)}%  •  TRACE ${tr.completed}/${tr.total}`, padX, 34);
 
       const displayScore = this.totalScore + this.stageScore;
       ctx.textAlign = 'right';
