@@ -3361,17 +3361,57 @@
     }
 
     // =========================================================================
-    // INDIRECT-REBOUND MECHANIC (ray/segment reflection off angled bumpers)
+    // INDIRECT-REBOUND MECHANIC (swept segment collision + validated reflection)
     // =========================================================================
-    _reflectVector(dx, dy, nx, ny) {
-      const dot = dx * nx + dy * ny;
-      const rx = dx - 2 * dot * nx;
-      const ry = dy - 2 * dot * ny;
-      const len = Math.hypot(rx, ry) || 1;
-      return { x: rx / len, y: ry / len };
+    _validateNormal(nx, ny, inDx, inDy) {
+      let x = Number.isFinite(nx) ? nx : 0;
+      let y = Number.isFinite(ny) ? ny : 0;
+      let len = Math.hypot(x, y);
+      if (len < 1e-6) {
+        // Fallback normal strictly opposite the incoming direction
+        x = -inDx;
+        y = -inDy;
+        len = Math.hypot(x, y) || 1;
+      }
+      x /= len;
+      y /= len;
+      // Ensure normal faces against the incoming velocity vector
+      if (x * inDx + y * inDy > 0) {
+        x = -x;
+        y = -y;
+      }
+      return { x, y };
     }
 
-    _raySegmentIntersect(ox, oy, dx, dy, seg, minT = 2) {
+    _reflectVector(dx, dy, nx, ny) {
+      const n = this._validateNormal(nx, ny, dx, dy);
+      const speed = Math.hypot(dx, dy) || 1;
+      const dot = dx * n.x + dy * n.y;
+      const rx = dx - 2 * dot * n.x;
+      const ry = dy - 2 * dot * n.y;
+      const rLen = Math.hypot(rx, ry) || 1;
+      // Explicitly preserve incoming speed magnitude after reflection
+      return { x: (rx / rLen) * speed, y: (ry / rLen) * speed, nx: n.x, ny: n.y };
+    }
+
+    _closestPointOnSegment(px, py, seg) {
+      const sx = seg.x2 - seg.x1;
+      const sy = seg.y2 - seg.y1;
+      const lenSq = sx * sx + sy * sy;
+      if (lenSq < 1e-8) {
+        return { x: seg.x1, y: seg.y1, u: 0, isCorner: true };
+      }
+      const rawU = ((px - seg.x1) * sx + (py - seg.y1) * sy) / lenSq;
+      const u = Math.max(0, Math.min(1, rawU));
+      return {
+        x: seg.x1 + sx * u,
+        y: seg.y1 + sy * u,
+        u,
+        isCorner: u <= 0.001 || u >= 0.999,
+      };
+    }
+
+    _raySegmentIntersect(ox, oy, dx, dy, seg, minT = 0.01) {
       const sx = seg.x2 - seg.x1;
       const sy = seg.y2 - seg.y1;
       const denom = dx * sy - dy * sx;
@@ -3381,7 +3421,7 @@
       const t = (qx * sy - qy * sx) / denom;
       const u = (qx * dy - qy * dx) / denom;
       if (t >= minT && u >= 0 && u <= 1) {
-        return { t, u, x: ox + dx * t, y: oy + dy * t };
+        return { t, u, x: ox + dx * t, y: oy + dy * t, isCorner: u <= 0.02 || u >= 0.98 };
       }
       return null;
     }
@@ -3430,6 +3470,7 @@
         dx: shot.dir.x,
         dy: shot.dir.y,
         speed: CONFIG.rebound.signalSpeed,
+        radius: 5,
         bounces: 0,
         lastBumperId: null,
         targetX,
@@ -3469,7 +3510,8 @@
         this.reboundPreview = null;
       }
 
-      // Advance active flying rebound signals
+      // Advance active flying rebound signals with anti-tunnelling substepping
+      const maxSubStepPx = 6;
       for (let i = this.reboundSignals.length - 1; i >= 0; i -= 1) {
         const sig = this.reboundSignals[i];
         sig.life -= dt;
@@ -3478,67 +3520,100 @@
           continue;
         }
 
-        const stepDist = sig.speed * dt;
-        let closestHit = null;
-        let hitBumper = null;
-        for (const b of BUMPER_WALLS) {
-          if (b.id === sig.lastBumperId) continue;
-          const hit = this._raySegmentIntersect(sig.x, sig.y, sig.dx, sig.dy, b, 1);
-          if (hit && hit.t <= stepDist && (!closestHit || hit.t < closestHit.t)) {
-            closestHit = hit;
-            hitBumper = b;
-          }
-        }
+        const totalStep = sig.speed * dt;
+        const subSteps = Math.max(1, Math.ceil(totalStep / maxSubStepPx));
+        const subDist = totalStep / subSteps;
+        const radius = sig.radius || 5;
 
-        if (closestHit && hitBumper) {
-          const refl = this._reflectVector(sig.dx, sig.dy, hitBumper.nx, hitBumper.ny);
-          this.reboundMarkers.push({
-            x: closestHit.x,
-            y: closestHit.y,
-            nx: hitBumper.nx,
-            ny: hitBumper.ny,
-            inX: sig.dx,
-            inY: sig.dy,
-            outX: refl.x,
-            outY: refl.y,
-            bounceNum: sig.bounces + 1,
-            life: CONFIG.rebound.markerLifeSec,
-            maxLife: CONFIG.rebound.markerLifeSec,
-          });
-          this.bumperFlashes[hitBumper.id] = 1;
-          this.particles.spawnBurst(closestHit.x, closestHit.y, CONFIG.colors.cyan, 10);
-          this.particles.spawnRing(closestHit.x, closestHit.y, CONFIG.colors.gold, 8, 42);
+        for (let s = 0; s < subSteps && !sig.done; s += 1) {
+          // 1. Exact swept ray-segment check for interior thin-bumper crossings
+          let closestHit = null;
+          let hitBumper = null;
+          let hitNormal = null;
 
-          sig.x = closestHit.x + refl.x * 1.5;
-          sig.y = closestHit.y + refl.y * 1.5;
-          sig.dx = refl.x;
-          sig.dy = refl.y;
-          sig.bounces += 1;
-          sig.lastBumperId = hitBumper.id;
-          sig.trail.push({ x: closestHit.x, y: closestHit.y });
-          if (sig.bounces > CONFIG.rebound.maxBounces) {
-            sig.done = true;
+          for (const b of BUMPER_WALLS) {
+            if (b.id === sig.lastBumperId) continue;
+            const hit = this._raySegmentIntersect(sig.x, sig.y, sig.dx, sig.dy, b, 0.01);
+            if (hit && hit.t <= subDist + radius && (!closestHit || hit.t < closestHit.t)) {
+              closestHit = hit;
+              hitBumper = b;
+              hitNormal = this._validateNormal(b.nx, b.ny, sig.dx, sig.dy);
+            }
           }
-        } else {
-          sig.x += sig.dx * stepDist;
-          sig.y += sig.dy * stepDist;
+
+          if (!closestHit) {
+            // Advance point and check capsule/corner endpoint proximity
+            const nextX = sig.x + sig.dx * subDist;
+            const nextY = sig.y + sig.dy * subDist;
+            for (const b of BUMPER_WALLS) {
+              if (b.id === sig.lastBumperId) continue;
+              const cp = this._closestPointOnSegment(nextX, nextY, b);
+              const dist = Math.hypot(nextX - cp.x, nextY - cp.y);
+              if (dist <= radius) {
+                const rawNx = cp.isCorner ? nextX - cp.x : b.nx;
+                const rawNy = cp.isCorner ? nextY - cp.y : b.ny;
+                closestHit = { x: cp.x, y: cp.y, t: subDist, isCorner: cp.isCorner };
+                hitBumper = b;
+                hitNormal = this._validateNormal(rawNx, rawNy, sig.dx, sig.dy);
+                break;
+              }
+            }
+
+            if (!closestHit) {
+              sig.x = nextX;
+              sig.y = nextY;
+            }
+          }
+
+          if (closestHit && hitBumper && hitNormal) {
+            const refl = this._reflectVector(sig.dx, sig.dy, hitNormal.x, hitNormal.y);
+            this.reboundMarkers.push({
+              x: closestHit.x,
+              y: closestHit.y,
+              nx: refl.nx,
+              ny: refl.ny,
+              inX: sig.dx,
+              inY: sig.dy,
+              outX: refl.x,
+              outY: refl.y,
+              isCorner: Boolean(closestHit.isCorner),
+              bounceNum: sig.bounces + 1,
+              life: CONFIG.rebound.markerLifeSec,
+              maxLife: CONFIG.rebound.markerLifeSec,
+            });
+            this.bumperFlashes[hitBumper.id] = 1;
+            this.particles.spawnBurst(closestHit.x, closestHit.y, CONFIG.colors.cyan, 10);
+            this.particles.spawnRing(closestHit.x, closestHit.y, CONFIG.colors.gold, 8, 42);
+
+            // Push safely outside bumper along validated normal to prevent re-penetration
+            sig.x = closestHit.x + refl.nx * (radius + 1.5);
+            sig.y = closestHit.y + refl.ny * (radius + 1.5);
+            sig.dx = refl.x;
+            sig.dy = refl.y;
+            sig.bounces += 1;
+            sig.lastBumperId = hitBumper.id;
+            sig.trail.push({ x: closestHit.x, y: closestHit.y });
+            if (sig.bounces > CONFIG.rebound.maxBounces) {
+              sig.done = true;
+            }
+          }
+
+          // Check target capture on each substep (strictly forbidden without >= 1 rebound)
+          const distToTarget = Math.hypot(sig.x - sig.targetX, sig.y - sig.targetY);
+          if (distToTarget <= CONFIG.rebound.hitTolerancePx) {
+            if (!CONFIG.rebound.requireRebound || sig.bounces >= 1) {
+              this.stageScore += CONFIG.rebound.bonusScore;
+              this.particles.spawnRing(sig.targetX, sig.targetY, CONFIG.colors.mint, 12, 62);
+              this._showFeedback(`BANK LOCK ×${sig.bounces}`, CONFIG.colors.mint);
+              sig.done = true;
+            } else {
+              this._showBlockedHint('REBOUND REQUIRED');
+            }
+          }
         }
 
         sig.trail.push({ x: sig.x, y: sig.y });
         if (sig.trail.length > 16) sig.trail.shift();
-
-        // Check target capture (strictly forbidden without >= 1 rebound when requireRebound is true)
-        const distToTarget = Math.hypot(sig.x - sig.targetX, sig.y - sig.targetY);
-        if (distToTarget <= CONFIG.rebound.hitTolerancePx) {
-          if (!CONFIG.rebound.requireRebound || sig.bounces >= 1) {
-            this.stageScore += CONFIG.rebound.bonusScore;
-            this.particles.spawnRing(sig.targetX, sig.targetY, CONFIG.colors.mint, 12, 62);
-            this._showFeedback(`BANK LOCK ×${sig.bounces}`, CONFIG.colors.mint);
-            sig.done = true;
-          } else {
-            this._showBlockedHint('REBOUND REQUIRED');
-          }
-        }
 
         // Remove if signal exits playfield bounds
         if (sig.x < 0 || sig.x > this.playfield.width || sig.y < 0 || sig.y > this.playfield.height) {
