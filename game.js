@@ -625,6 +625,10 @@
       // Seed pantograph position so the initial frame renders cleanly on the ring
       this.rig.snapTo(this.cx + this.vaultR * 0.88, this.cy);
 
+      // Precompute deterministic frozen vault scene geometry (pure render path)
+      this.fractureZones = this._buildFractureZones();
+      this.wallBlueprintData = this._buildWallBlueprintData();
+
       this._bindEvents();
       this._syncAudioLabel();
       this._updateBestScoreText();
@@ -1197,6 +1201,7 @@
       ctx.scale(this.playfieldScale, this.playfieldScale);
 
       this._drawPlayfieldFrame(ctx);
+      this._drawVaultScene(ctx);
       this._drawVaultMechanism(ctx);
       this.rig.draw(ctx, this.cx, this.cy, this.vaultR);
       this.particles.drawEffects(ctx);
@@ -1207,6 +1212,92 @@
       }
 
       ctx.restore();
+    }
+
+    _seededRand(seed) {
+      let s = seed >>> 0;
+      return () => {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 4294967296;
+      };
+    }
+
+    _buildFractureZones() {
+      const specs = [
+        { x: 214, y: 158, r: 44, branches: 6, seed: 101 },
+        { x: 632, y: 168, r: 48, branches: 7, seed: 207 },
+        { x: 174, y: 516, r: 42, branches: 6, seed: 313 },
+        { x: 642, y: 506, r: 50, branches: 7, seed: 419 },
+        { x: 420, y: 564, r: 34, branches: 5, seed: 523 },
+      ];
+
+      return specs.map((spec) => {
+        const rand = this._seededRand(spec.seed);
+        const cracks = [];
+        const shards = [];
+
+        for (let b = 0; b < spec.branches; b += 1) {
+          const baseAngle = (Math.PI * 2 * b) / spec.branches + (rand() - 0.5) * 0.55;
+          const pts = [{ x: 0, y: 0 }];
+          let curX = 0;
+          let curY = 0;
+          let angle = baseAngle;
+          const segs = 3 + Math.floor(rand() * 2);
+          const stepLen = (spec.r * (0.65 + rand() * 0.45)) / segs;
+
+          for (let s = 0; s < segs; s += 1) {
+            angle += (rand() - 0.5) * 0.58;
+            curX += Math.cos(angle) * stepLen;
+            curY += Math.sin(angle) * stepLen;
+            pts.push({ x: curX, y: curY });
+
+            // Secondary hairline fork
+            if (s === 1 && rand() > 0.35) {
+              const forkAngle = angle + (rand() > 0.5 ? 1 : -1) * (0.45 + rand() * 0.45);
+              const forkLen = stepLen * (0.7 + rand() * 0.65);
+              cracks.push([
+                { x: curX, y: curY },
+                { x: curX + Math.cos(forkAngle) * forkLen, y: curY + Math.sin(forkAngle) * forkLen },
+              ]);
+            }
+          }
+          cracks.push(pts);
+        }
+
+        // Translucent angular ice crystal shards around the fracture epicenter
+        const shardCount = 5 + Math.floor(rand() * 4);
+        for (let k = 0; k < shardCount; k += 1) {
+          const a = rand() * Math.PI * 2;
+          const dist = spec.r * (0.18 + rand() * 0.55);
+          const size = 2.5 + rand() * 4.5;
+          shards.push({
+            x: Math.cos(a) * dist,
+            y: Math.sin(a) * dist,
+            rot: rand() * Math.PI,
+            size,
+          });
+        }
+
+        return { x: spec.x, y: spec.y, r: spec.r, cracks, shards };
+      });
+    }
+
+    _buildWallBlueprintData() {
+      const rand = this._seededRand(808);
+      const rivets = [];
+      // Side wall rivet rows
+      for (let y = 78; y <= 578; y += 62) {
+        rivets.push({ x: 18, y });
+        rivets.push({ x: 146, y });
+        rivets.push({ x: 694, y });
+        rivets.push({ x: 822, y });
+      }
+      // Faint blueprint elevation micro-bars inside giant wall bays
+      const specBars = Array.from({ length: 8 }, (_, i) => ({
+        idx: i,
+        frac: 0.25 + rand() * 0.65,
+      }));
+      return { rivets, specBars };
     }
 
     _drawBackdrop(ctx, vw, vh) {
@@ -1220,32 +1311,737 @@
         scaledVaultR * 0.25,
         centerX,
         centerY,
-        Math.max(vw, vh) * 0.72,
+        Math.max(vw, vh) * 0.78,
       );
-      bg.addColorStop(0, '#102741');
-      bg.addColorStop(0.55, '#071423');
-      bg.addColorStop(1, CONFIG.colors.abyss);
+      bg.addColorStop(0, '#0f2842');
+      bg.addColorStop(0.5, '#071628');
+      bg.addColorStop(1, '#030811');
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, vw, vh);
 
-      // Subtle architectural blueprint grid scaled proportionally with playfield
+      // Full-bleed giant blueprint wall drafting grid (subtle cool cyan)
       ctx.save();
-      ctx.strokeStyle = 'rgba(156, 216, 245, 0.045)';
+      const minorStep = Math.max(12, 26 * this.playfieldScale);
+      const majorStep = minorStep * 4;
+      const minStartX = ((centerX % minorStep) + minorStep) % minorStep;
+      const minStartY = ((centerY % minorStep) + minorStep) % minorStep;
+
+      ctx.strokeStyle = 'rgba(130, 198, 240, 0.03)';
       ctx.lineWidth = 1;
-      const step = Math.max(18, 52 * this.playfieldScale);
-      const startX = ((centerX % step) + step) % step;
-      const startY = ((centerY % step) + step) % step;
-      for (let x = startX; x < vw; x += step) {
-        ctx.beginPath();
+      ctx.beginPath();
+      for (let x = minStartX; x < vw; x += minorStep) {
         ctx.moveTo(x, 0);
         ctx.lineTo(x, vh);
-        ctx.stroke();
       }
-      for (let y = startY; y < vh; y += step) {
-        ctx.beginPath();
+      for (let y = minStartY; y < vh; y += minorStep) {
         ctx.moveTo(0, y);
         ctx.lineTo(vw, y);
+      }
+      ctx.stroke();
+
+      const majStartX = ((centerX % majorStep) + majorStep) % majorStep;
+      const majStartY = ((centerY % majorStep) + majorStep) % majorStep;
+      ctx.strokeStyle = 'rgba(94, 210, 245, 0.068)';
+      ctx.beginPath();
+      for (let x = majStartX; x < vw; x += majorStep) {
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, vh);
+      }
+      for (let y = majStartY; y < vh; y += majorStep) {
+        ctx.moveTo(0, y);
+        ctx.lineTo(vw, y);
+      }
+      ctx.stroke();
+
+      // Towering outer vault bulkhead silhouettes bleeding past playfield edges
+      const sideEdgeL = this.playfieldOffsetX + 150 * this.playfieldScale;
+      const sideEdgeR = this.playfieldOffsetX + 690 * this.playfieldScale;
+      if (sideEdgeL > 0) {
+        const leftWall = ctx.createLinearGradient(0, 0, sideEdgeL, 0);
+        leftWall.addColorStop(0, 'rgba(6, 20, 38, 0.72)');
+        leftWall.addColorStop(1, 'rgba(14, 42, 72, 0.24)');
+        ctx.fillStyle = leftWall;
+        ctx.fillRect(0, 0, sideEdgeL, vh);
+      }
+      if (sideEdgeR < vw) {
+        const rightWall = ctx.createLinearGradient(sideEdgeR, 0, vw, 0);
+        rightWall.addColorStop(0, 'rgba(14, 42, 72, 0.24)');
+        rightWall.addColorStop(1, 'rgba(6, 20, 38, 0.72)');
+        ctx.fillStyle = rightWall;
+        ctx.fillRect(sideEdgeR, 0, vw - sideEdgeR, vh);
+      }
+
+      // Subtle architectural blueprint rings framing the entire chamber
+      ctx.strokeStyle = 'rgba(94, 210, 245, 0.05)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([8, 10]);
+      ctx.beginPath();
+      ctx.arc(centerX, centerY, scaledVaultR * 1.92, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(centerX, centerY, scaledVaultR * 2.45, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    _drawVaultScene(ctx) {
+      this._drawFloorDeckAndLanes(ctx);
+      this._drawFrostFractureZones(ctx);
+      this._drawGiantWallFlanks(ctx);
+      this._drawMiniatureSourcePanels(ctx);
+      this._drawFrostValveArrays(ctx);
+      this._drawAngledBumperWalls(ctx);
+    }
+
+    _drawFloorDeckAndLanes(ctx) {
+      const w = this.playfield.width;
+      const h = this.playfield.height;
+      const cx = this.cx;
+      const cy = this.cy;
+
+      ctx.save();
+      // Main frozen storage deck bay
+      const floorGrad = ctx.createLinearGradient(152, 54, 688, h - 54);
+      floorGrad.addColorStop(0, 'rgba(9, 24, 40, 0.65)');
+      floorGrad.addColorStop(0.5, 'rgba(11, 29, 48, 0.5)');
+      floorGrad.addColorStop(1, 'rgba(7, 19, 34, 0.72)');
+      ctx.fillStyle = floorGrad;
+      ctx.fillRect(152, 58, 536, h - 116);
+
+      // Subtle steel deck tile seams
+      ctx.strokeStyle = 'rgba(156, 216, 245, 0.055)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = 220; x < 680; x += 100) {
+        ctx.moveTo(x, 60);
+        ctx.lineTo(x, h - 60);
+      }
+      for (let y = 112; y < h - 60; y += 100) {
+        ctx.moveTo(154, y);
+        ctx.lineTo(686, y);
+      }
+      ctx.stroke();
+
+      // Split-lane floor markings (vertical cryo-transfer corridors)
+      const laneOffset = 34;
+      const drawLaneStripe = (x1, y1, x2, y2, color, dash = []) => {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.setLineDash(dash);
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
         ctx.stroke();
+        ctx.restore();
+      };
+
+      // Subtle frost-tinted split lane fills
+      ctx.fillStyle = 'rgba(94, 210, 245, 0.025)';
+      ctx.fillRect(cx - laneOffset - 22, 62, 40, 74);
+      ctx.fillRect(cx + laneOffset - 18, 62, 40, 74);
+      ctx.fillRect(cx - laneOffset - 22, 502, 40, 92);
+      ctx.fillRect(cx + laneOffset - 18, 502, 40, 92);
+
+      // Center split median divider (muted brass dashes)
+      drawLaneStripe(cx, 62, cx, 118, 'rgba(217, 164, 65, 0.24)', [6, 6]);
+      drawLaneStripe(cx, 506, cx, 594, 'rgba(217, 164, 65, 0.24)', [6, 6]);
+
+      // Outer lane boundaries (upper + lower split lanes)
+      drawLaneStripe(cx - 56, 62, cx - 56, 126, 'rgba(156, 216, 245, 0.14)', [10, 6]);
+      drawLaneStripe(cx + 56, 62, cx + 56, 126, 'rgba(156, 216, 245, 0.14)', [10, 6]);
+      drawLaneStripe(cx - 56, 502, cx - 56, 594, 'rgba(156, 216, 245, 0.14)', [10, 6]);
+      drawLaneStripe(cx + 56, 502, cx + 56, 594, 'rgba(156, 216, 245, 0.14)', [10, 6]);
+
+      // Horizontal split-lane transit corridors entering from left & right alcoves
+      ctx.fillStyle = 'rgba(94, 210, 245, 0.022)';
+      ctx.fillRect(154, cy - 42, 78, 36);
+      ctx.fillRect(154, cy + 6, 78, 36);
+      ctx.fillRect(w - 232, cy - 42, 78, 36);
+      ctx.fillRect(w - 232, cy + 6, 78, 36);
+
+      drawLaneStripe(154, cy, 232, cy, 'rgba(217, 164, 65, 0.22)', [6, 5]);
+      drawLaneStripe(w - 232, cy, w - 154, cy, 'rgba(217, 164, 65, 0.22)', [6, 5]);
+      drawLaneStripe(154, cy - 44, 224, cy - 44, 'rgba(156, 216, 245, 0.13)');
+      drawLaneStripe(154, cy + 44, 224, cy + 44, 'rgba(156, 216, 245, 0.13)');
+      drawLaneStripe(w - 224, cy - 44, w - 154, cy - 44, 'rgba(156, 216, 245, 0.13)');
+      drawLaneStripe(w - 224, cy + 44, w - 154, cy + 44, 'rgba(156, 216, 245, 0.13)');
+
+      // Painted directional floor chevrons inside split lanes
+      ctx.strokeStyle = 'rgba(156, 216, 245, 0.15)';
+      ctx.lineWidth = 1.6;
+      const drawChevron = (x, y, dirX, dirY, s = 6) => {
+        ctx.beginPath();
+        if (dirY !== 0) {
+          ctx.moveTo(x - s, y - dirY * s * 0.65);
+          ctx.lineTo(x, y + dirY * s * 0.45);
+          ctx.lineTo(x + s, y - dirY * s * 0.65);
+        } else {
+          ctx.moveTo(x - dirX * s * 0.65, y - s);
+          ctx.lineTo(x + dirX * s * 0.45, y);
+          ctx.lineTo(x - dirX * s * 0.65, y + s);
+        }
+        ctx.stroke();
+      };
+
+      drawChevron(cx - 32, 82, 0, 1);
+      drawChevron(cx + 32, 82, 0, -1);
+      drawChevron(cx - 32, 558, 0, -1);
+      drawChevron(cx + 32, 558, 0, 1);
+      drawChevron(cx - 32, 576, 0, -1);
+      drawChevron(cx + 32, 576, 0, 1);
+
+      drawChevron(182, cy - 24, 1, 0, 5.5);
+      drawChevron(182, cy + 24, -1, 0, 5.5);
+      drawChevron(w - 182, cy - 24, -1, 0, 5.5);
+      drawChevron(w - 182, cy + 24, 1, 0, 5.5);
+
+      // Faint stenciled lane markings
+      ctx.fillStyle = 'rgba(156, 216, 245, 0.15)';
+      ctx.font = `600 8px ${this.monoFont}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('LANE A', cx - 32, 530);
+      ctx.fillText('LANE B', cx + 32, 530);
+      ctx.restore();
+    }
+
+    _drawFrostFractureZones(ctx) {
+      const stabFrac = Math.max(0, Math.min(1, this.stability / CONFIG.maxStability));
+      const stressGlow = stabFrac < 0.45 ? (1 - stabFrac / 0.45) * 0.14 : 0;
+
+      ctx.save();
+      for (const zone of this.fractureZones) {
+        ctx.save();
+        ctx.translate(zone.x, zone.y);
+
+        // Translucent frosted surface patch
+        const icePatch = ctx.createRadialGradient(0, 0, 2, 0, 0, zone.r);
+        icePatch.addColorStop(0, `rgba(176, 232, 255, ${0.12 + stressGlow})`);
+        icePatch.addColorStop(0.55, `rgba(94, 184, 230, ${0.06 + stressGlow * 0.4})`);
+        icePatch.addColorStop(1, 'rgba(94, 184, 230, 0)');
+        ctx.fillStyle = icePatch;
+        ctx.beginPath();
+        ctx.arc(0, 0, zone.r, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Dark fracture shadow lines (batched)
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = 'rgba(3, 10, 20, 0.55)';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        for (const pts of zone.cracks) {
+          ctx.moveTo(pts[0].x, pts[0].y + 1);
+          for (let i = 1; i < pts.length; i += 1) {
+            ctx.lineTo(pts[i].x, pts[i].y + 1);
+          }
+        }
+        ctx.stroke();
+
+        // Crisp pale-cyan brittle ice crack highlights (batched)
+        ctx.strokeStyle =
+          stressGlow > 0.04
+            ? `rgba(255, 168, 168, ${0.28 + stressGlow})`
+            : 'rgba(190, 240, 255, 0.34)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        for (const pts of zone.cracks) {
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i += 1) {
+            ctx.lineTo(pts[i].x, pts[i].y);
+          }
+        }
+        ctx.stroke();
+
+        // Scattered frost crystal shards
+        ctx.fillStyle = 'rgba(205, 244, 255, 0.28)';
+        for (const shard of zone.shards) {
+          ctx.save();
+          ctx.translate(shard.x, shard.y);
+          ctx.rotate(shard.rot);
+          ctx.beginPath();
+          ctx.moveTo(0, -shard.size);
+          ctx.lineTo(shard.size * 0.55, 0);
+          ctx.lineTo(0, shard.size * 0.7);
+          ctx.lineTo(-shard.size * 0.5, 0);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    _drawGiantWallFlanks(ctx) {
+      const h = this.playfield.height;
+      const drawWallSlab = (x, width, isRight) => {
+        ctx.save();
+        const grad = ctx.createLinearGradient(isRight ? x : x + width, 0, isRight ? x + width : x, 0);
+        grad.addColorStop(0, '#0f2740');
+        grad.addColorStop(0.65, '#0b1e33');
+        grad.addColorStop(1, '#071424');
+        ctx.fillStyle = grad;
+        ctx.fillRect(x, 60, width, h - 120);
+
+        // Blueprint drafting sub-grid etched into giant vault wall
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x, 60, width, h - 120);
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(94, 210, 245, 0.08)';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        for (let gx = x; gx <= x + width; gx += 18) {
+          ctx.moveTo(gx, 60);
+          ctx.lineTo(gx, h - 60);
+        }
+        for (let gy = 60; gy <= h - 60; gy += 18) {
+          ctx.moveTo(x, gy);
+          ctx.lineTo(x + width, gy);
+        }
+        ctx.stroke();
+
+        // Giant faint vault-elevation blueprint arcs drawn behind panels
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.11)';
+        ctx.lineWidth = 1.2;
+        const arcX = isRight ? x - 14 : x + width + 14;
+        ctx.beginPath();
+        ctx.arc(arcX, this.cy, 152, isRight ? -Math.PI * 0.48 : Math.PI * 0.52, isRight ? Math.PI * 0.48 : Math.PI * 1.48);
+        ctx.stroke();
+        ctx.setLineDash([4, 5]);
+        ctx.beginPath();
+        ctx.arc(arcX, this.cy, 126, isRight ? -Math.PI * 0.48 : Math.PI * 0.52, isRight ? Math.PI * 0.48 : Math.PI * 1.48);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+
+        // Inner structural rim bevel
+        const edgeX = isRight ? x : x + width;
+        ctx.strokeStyle = 'rgba(130, 212, 245, 0.24)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(edgeX, 60);
+        ctx.lineTo(edgeX, h - 60);
+        ctx.stroke();
+
+        // Outer border hairline
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.12)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 0.5, 60.5, width - 1, h - 121);
+
+        // Stenciled giant blueprint bay label
+        ctx.fillStyle = 'rgba(156, 216, 245, 0.22)';
+        ctx.font = `700 9px ${this.monoFont}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(isRight ? 'BULKHEAD R-04' : 'BULKHEAD L-04', x + width * 0.5, 578);
+        ctx.fillStyle = 'rgba(94, 231, 255, 0.16)';
+        ctx.font = `600 8px ${this.monoFont}`;
+        ctx.fillText(isRight ? '-196°C SEAL' : 'SPEC 4.8-BP', x + width * 0.5, 591);
+        ctx.restore();
+      };
+
+      drawWallSlab(10, 142, false);
+      drawWallSlab(688, 142, true);
+
+      // Structural wall rivets
+      ctx.save();
+      ctx.fillStyle = 'rgba(156, 216, 245, 0.22)';
+      for (const rv of this.wallBlueprintData.rivets) {
+        ctx.beginPath();
+        ctx.arc(rv.x, rv.y, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    _drawMiniatureSourcePanels(ctx) {
+      const stage = this._currentStage();
+      const t = this.elapsed;
+
+      const drawPanelFrame = (x, y, w, h, title, statusColor) => {
+        ctx.save();
+        ctx.fillStyle = 'rgba(6, 22, 40, 0.86)';
+        ctx.strokeStyle = 'rgba(94, 210, 245, 0.28)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(x, y, w, h, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        // Subtle inner blueprint grid
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(x + 2, y + 2, w - 4, h - 4, 4);
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(94, 210, 245, 0.08)';
+        ctx.lineWidth = 0.7;
+        ctx.beginPath();
+        for (let gx = x + 12; gx < x + w; gx += 12) {
+          ctx.moveTo(gx, y);
+          ctx.lineTo(gx, y + h);
+        }
+        for (let gy = y + 12; gy < y + h; gy += 12) {
+          ctx.moveTo(x, gy);
+          ctx.lineTo(x + w, gy);
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        // Title header strip
+        ctx.fillStyle = 'rgba(18, 52, 84, 0.6)';
+        ctx.fillRect(x + 1, y + 1, w - 2, 16);
+        ctx.fillStyle = 'rgba(156, 216, 245, 0.62)';
+        ctx.font = `700 8px ${this.monoFont}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(title, x + 6, y + 9.5);
+
+        // Status LED
+        const ledPulse = 0.5 + 0.5 * Math.sin(t * 3.1);
+        ctx.fillStyle = statusColor;
+        ctx.globalAlpha = 0.55 + ledPulse * 0.45;
+        ctx.beginPath();
+        ctx.arc(x + w - 8, y + 9, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.restore();
+      };
+
+      // 1. Top-Left: Cryo Cylinder Schematic + Live Harmonic Wave
+      {
+        const x = 24;
+        const y = 74;
+        const w = 114;
+        const h = 122;
+        drawPanelFrame(x, y, w, h, 'BP-01 // CORE', CONFIG.colors.cyan);
+
+        ctx.save();
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.45)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 18, y + 30, 34, 48);
+        ctx.beginPath();
+        ctx.arc(x + 35, y + 54, 11, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x + 10, y + 54);
+        ctx.lineTo(x + 60, y + 54);
+        ctx.stroke();
+
+        // Small dimension lines
+        ctx.fillStyle = 'rgba(156, 216, 245, 0.42)';
+        ctx.font = `600 7px ${this.monoFont}`;
+        ctx.fillText('Ø 3.5m', x + 64, y + 42);
+        ctx.fillText('LN2 HI', x + 64, y + 56);
+        ctx.fillText('SEALED', x + 64, y + 70);
+
+        // Harmonic sine trace
+        ctx.strokeStyle = 'rgba(94, 242, 184, 0.55)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        for (let px = 0; px <= w - 18; px += 2) {
+          const sx = x + 9 + px;
+          const sy = y + 101 + Math.sin(px * 0.14 + t * 3.5) * (6 + this.beatPulse * 4);
+          if (px === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 2. Bottom-Left: Pantograph Linkage Source Spec + Pressure Bars
+      {
+        const x = 24;
+        const y = 434;
+        const w = 114;
+        const h = 118;
+        drawPanelFrame(x, y, w, h, 'BP-02 // ARM', CONFIG.colors.gold);
+
+        ctx.save();
+        // Tiny schematic pantograph diamond
+        const mx = x + 36;
+        const my = y + 56;
+        const flex = Math.sin(t * 1.4) * 5;
+        ctx.strokeStyle = 'rgba(246, 196, 83, 0.48)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(mx - 18, my + 10);
+        ctx.lineTo(mx - 4, my - 12 + flex * 0.4);
+        ctx.lineTo(mx + 22, my + flex * 0.2);
+        ctx.lineTo(mx + 4, my + 18 - flex * 0.3);
+        ctx.closePath();
+        ctx.stroke();
+
+        // Pressure source bars
+        const bx = x + 12;
+        const by = y + 84;
+        for (let i = 0; i < this.wallBlueprintData.specBars.length; i += 1) {
+          const bar = this.wallBlueprintData.specBars[i];
+          const wave = 0.72 + 0.28 * Math.sin(t * 2.2 + i * 0.8);
+          const bh = Math.max(4, Math.round(bar.frac * wave * 24));
+          ctx.fillStyle = i === 6 ? 'rgba(246, 196, 83, 0.46)' : 'rgba(94, 231, 255, 0.36)';
+          ctx.fillRect(bx + i * 11.5, by + 24 - bh, 7, bh);
+        }
+        ctx.restore();
+      }
+
+      // 3. Top-Right: Live Stage Node Blueprint Mirror
+      {
+        const x = 702;
+        const y = 74;
+        const w = 114;
+        const h = 122;
+        drawPanelFrame(x, y, w, h, 'BP-03 // SEAL', CONFIG.colors.mint);
+
+        ctx.save();
+        const rcx = x + w * 0.5;
+        const rcy = y + 66;
+        const rr = 30;
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.36)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(rcx, rcy, rr, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Mini crosshairs
+        ctx.strokeStyle = 'rgba(156, 216, 245, 0.18)';
+        ctx.beginPath();
+        ctx.moveTo(rcx - rr - 6, rcy);
+        ctx.lineTo(rcx + rr + 6, rcy);
+        ctx.moveTo(rcx, rcy - rr - 6);
+        ctx.lineTo(rcx, rcy + rr + 6);
+        ctx.stroke();
+
+        for (let i = 0; i < stage.nodeCount; i += 1) {
+          const a = -Math.PI / 2 + (Math.PI * 2 * i) / stage.nodeCount;
+          const nx = rcx + Math.cos(a) * rr;
+          const ny = rcy + Math.sin(a) * rr;
+          ctx.fillStyle = 'rgba(94, 242, 184, 0.55)';
+          ctx.beginPath();
+          ctx.arc(nx, ny, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = 'rgba(156, 216, 245, 0.48)';
+        ctx.font = `600 7px ${this.monoFont}`;
+        ctx.textAlign = 'center';
+        ctx.fillText(`${stage.nodeCount}-NODE ARRAY`, rcx, y + 111);
+        ctx.restore();
+      }
+
+      // 4. Bottom-Right: Thermal Drift Curve Blueprint
+      {
+        const x = 702;
+        const y = 434;
+        const w = 114;
+        const h = 118;
+        const stabFrac = Math.max(0, Math.min(1, this.stability / CONFIG.maxStability));
+        const ledCol = stabFrac > 0.45 ? CONFIG.colors.cyan : CONFIG.colors.coral;
+        drawPanelFrame(x, y, w, h, 'BP-04 // CRYO', ledCol);
+
+        ctx.save();
+        ctx.strokeStyle = 'rgba(156, 216, 245, 0.22)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x + 12, y + 84);
+        ctx.lineTo(x + w - 12, y + 84);
+        ctx.moveTo(x + 12, y + 32);
+        ctx.lineTo(x + 12, y + 84);
+        ctx.stroke();
+
+        // Thermal curve
+        ctx.strokeStyle = stabFrac > 0.45 ? 'rgba(94, 231, 255, 0.58)' : 'rgba(255, 107, 107, 0.65)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        for (let i = 0; i <= 16; i += 1) {
+          const frac = i / 16;
+          const px = x + 14 + frac * (w - 28);
+          const py = y + 74 - Math.sin(frac * Math.PI * 1.4 + t * 0.9) * 14 - frac * 18 * stabFrac;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+
+        ctx.fillStyle = 'rgba(156, 216, 245, 0.5)';
+        ctx.font = `600 7px ${this.monoFont}`;
+        ctx.fillText(`STAB ${Math.round(this.stability)}%`, x + 12, y + 100);
+        ctx.fillText('-196°C', x + 68, y + 100);
+        ctx.restore();
+      }
+    }
+
+    _drawFrostValveArrays(ctx) {
+      const t = this.elapsed;
+      const pulse = this.beatPulse;
+
+      const drawArray = (pipeX, dir, startY, endY) => {
+        ctx.save();
+        // Recessed alcove shadow backing
+        const bayX = dir > 0 ? pipeX - 18 : pipeX - 78;
+        ctx.fillStyle = 'rgba(4, 12, 24, 0.62)';
+        ctx.strokeStyle = 'rgba(94, 210, 245, 0.14)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bayX, startY - 12, 96, endY - startY + 24, 6);
+        ctx.fill();
+        ctx.stroke();
+
+        // Insulated vertical cryo-manifold pipe
+        const pipeGrad = ctx.createLinearGradient(pipeX - 8, 0, pipeX + 8, 0);
+        pipeGrad.addColorStop(0, '#0d2236');
+        pipeGrad.addColorStop(0.5, '#2b5478');
+        pipeGrad.addColorStop(1, '#0b1b2c');
+        ctx.fillStyle = pipeGrad;
+        ctx.fillRect(pipeX - 7, startY, 14, endY - startY);
+
+        // Pipe flange collars & frost highlights
+        for (let fy = startY + 12; fy < endY; fy += 38) {
+          ctx.fillStyle = '#183450';
+          ctx.strokeStyle = 'rgba(156, 216, 245, 0.32)';
+          ctx.lineWidth = 1;
+          ctx.fillRect(pipeX - 10, fy - 3, 20, 6);
+          ctx.strokeRect(pipeX - 10, fy - 3, 20, 6);
+        }
+
+        // Articulated mini scissor frost-valve pantograph links (3 stacked valves)
+        const valveCount = 3;
+        const span = (endY - startY - 40) / (valveCount - 1);
+        for (let i = 0; i < valveCount; i += 1) {
+          const vy = startY + 20 + i * span;
+          const phase = t * 1.6 + i * 1.3 + (dir < 0 ? 0.8 : 0);
+          const ext = 30 + Math.sin(phase) * 7 + pulse * 4;
+          const midX = pipeX + dir * (ext * 0.52);
+          const tipX = pipeX + dir * ext;
+          const scissorH = 14 - (ext - 26) * 0.25;
+
+          // Scissor cross struts
+          ctx.lineCap = 'round';
+          ctx.strokeStyle = 'rgba(90, 142, 180, 0.48)';
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.moveTo(pipeX, vy - scissorH * 0.7);
+          ctx.lineTo(midX, vy + scissorH * 0.7);
+          ctx.lineTo(tipX, vy);
+          ctx.moveTo(pipeX, vy + scissorH * 0.7);
+          ctx.lineTo(midX, vy - scissorH * 0.7);
+          ctx.lineTo(tipX, vy);
+          ctx.stroke();
+
+          // Valve joints (muted brass + frost core)
+          ctx.fillStyle = '#12263c';
+          ctx.strokeStyle = 'rgba(217, 164, 65, 0.42)';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(midX, vy, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          // Frost-valve wheel / nozzle head
+          ctx.fillStyle = '#0c2238';
+          ctx.strokeStyle = 'rgba(156, 216, 245, 0.46)';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(tipX, vy, 6.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = `rgba(94, 231, 255, ${0.32 + pulse * 0.25})`;
+          ctx.beginPath();
+          ctx.arc(tipX, vy, 2.2, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Soft ambient cryo vapor wisp drifting from valve nozzle (purely time-based)
+          for (let w = 0; w < 2; w += 1) {
+            const wp = (t * 0.55 + i * 0.37 + w * 0.5) % 1;
+            const wx = tipX + dir * (6 + wp * 26);
+            const wy = vy - wp * 10 + Math.sin(wp * 5 + i) * 3;
+            ctx.fillStyle = `rgba(186, 236, 255, ${(1 - wp) * 0.14})`;
+            ctx.beginPath();
+            ctx.arc(wx, wy, 2.5 + wp * 6.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        ctx.restore();
+      };
+
+      // Symmetrical left & right frost-valve pantograph arrays
+      drawArray(54, 1, 232, 392);
+      drawArray(786, -1, 232, 392);
+    }
+
+    _drawAngledBumperWalls(ctx) {
+      const bumpers = [
+        // Upper-left angled bumper
+        { x1: 152, y1: 146, x2: 244, y2: 64, nx: 0.67, ny: 0.74 },
+        // Upper-right angled bumper
+        { x1: 596, y1: 64, x2: 688, y2: 146, nx: -0.67, ny: 0.74 },
+        // Lower-left angled bumper
+        { x1: 152, y1: 486, x2: 244, y2: 568, nx: 0.67, ny: -0.74 },
+        // Lower-right angled bumper
+        { x1: 596, y1: 568, x2: 688, y2: 486, nx: -0.67, ny: -0.74 },
+      ];
+
+      ctx.save();
+      for (const b of bumpers) {
+        const dx = b.x2 - b.x1;
+        const dy = b.y2 - b.y1;
+        const thickness = 18;
+        const ox = -b.nx * thickness;
+        const oy = -b.ny * thickness;
+
+        // Corner armored wall body
+        ctx.fillStyle = '#0e243a';
+        ctx.strokeStyle = 'rgba(130, 198, 235, 0.28)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(b.x1, b.y1);
+        ctx.lineTo(b.x2, b.y2);
+        ctx.lineTo(b.x2 + ox, b.y2 + oy);
+        ctx.lineTo(b.x1 + ox, b.y1 + oy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // Diagonal muted brass cryo-hazard chevron bands inside bumper
+        ctx.save();
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(217, 164, 65, 0.2)';
+        ctx.lineWidth = 6;
+        for (let t = -0.2; t <= 1.2; t += 0.22) {
+          const sx = b.x1 + dx * t;
+          const sy = b.y1 + dy * t;
+          ctx.beginPath();
+          ctx.moveTo(sx + ox * 0.1, sy + oy * 0.1);
+          ctx.lineTo(sx + ox * 1.15 - dx * 0.08, sy + oy * 1.15 - dy * 0.08);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // Inner frosted impact cushion rail facing the vault
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = 'rgba(94, 231, 255, 0.34)';
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(b.x1 + b.nx * 2, b.y1 + b.ny * 2);
+        ctx.lineTo(b.x2 + b.nx * 2, b.y2 + b.ny * 2);
+        ctx.stroke();
+
+        // Anchor end-caps
+        ctx.fillStyle = '#183754';
+        ctx.strokeStyle = 'rgba(217, 164, 65, 0.45)';
+        ctx.lineWidth = 1.4;
+        for (const [px, py] of [
+          [b.x1, b.y1],
+          [b.x2, b.y2],
+        ]) {
+          ctx.beginPath();
+          ctx.arc(px + ox * 0.45, py + oy * 0.45, 4.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
       }
       ctx.restore();
     }
@@ -1289,9 +2085,20 @@
       ctx.save();
       ctx.translate(this.cx, this.cy);
 
+      // Darkened isolation recess directly behind the active vault mechanism
+      // so lock nodes, timing rings, and the stylus pop cleanly from the scene
+      const recess = ctx.createRadialGradient(0, 0, r * 0.55, 0, 0, r + 48);
+      recess.addColorStop(0, 'rgba(3, 10, 20, 0.85)');
+      recess.addColorStop(0.75, 'rgba(4, 13, 25, 0.62)');
+      recess.addColorStop(1, 'rgba(4, 13, 25, 0)');
+      ctx.fillStyle = recess;
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 48, 0, Math.PI * 2);
+      ctx.fill();
+
       // Outer cryo-chamber bulkhead halo
       const halo = ctx.createRadialGradient(0, 0, r * 0.72, 0, 0, r * 1.45);
-      halo.addColorStop(0, `rgba(94, 231, 255, ${0.07 + this.beatPulse * 0.07})`);
+      halo.addColorStop(0, `rgba(94, 231, 255, ${0.09 + this.beatPulse * 0.08})`);
       halo.addColorStop(1, 'rgba(94, 231, 255, 0)');
       ctx.fillStyle = halo;
       ctx.beginPath();
