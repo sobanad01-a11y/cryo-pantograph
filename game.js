@@ -22,6 +22,16 @@
     missStabilityPenalty: 22,
     strayHitPenalty: 10,
     perfectStabilityBonus: 2,
+    input: {
+      steerSpeed: 310,
+      scaleMin: 0.75,
+      scaleMax: 1.25,
+      scaleSpeed: 0.72,
+      scaleWheelStep: 0.05,
+      scalePresets: [0.8, 1.0, 1.2],
+      pulseCooldownSec: 0.08,
+      manualReturnSec: 2.4,
+    },
     storageKeyBest: 'cryo_pantograph_best_score_v1',
     storageKeyProgress: 'cryo_pantograph_progress_v1',
     storageKeyMute: 'cryo_pantograph_muted_v1',
@@ -346,7 +356,18 @@
       this.targetY = 0;
       this.pulseFlash = 0;
       this.flashColor = CONFIG.colors.cyan;
+      this.scaleRatio = 1.0;
+      this.targetScaleRatio = 1.0;
+      this.manualReticle = false;
       this.initialized = false;
+    }
+
+    setScaleRatio(ratio) {
+      this.targetScaleRatio = Math.max(CONFIG.input.scaleMin, Math.min(CONFIG.input.scaleMax, ratio));
+    }
+
+    setManualReticle(active) {
+      this.manualReticle = Boolean(active);
     }
 
     snapTo(x, y) {
@@ -374,6 +395,7 @@
       const follow = 1 - Math.exp(-15 * dt);
       this.tipX += (this.targetX - this.tipX) * follow;
       this.tipY += (this.targetY - this.tipY) * follow;
+      this.scaleRatio += (this.targetScaleRatio - this.scaleRatio) * (1 - Math.exp(-12 * dt));
       this.pulseFlash = Math.max(0, this.pulseFlash - dt * 3.8);
     }
 
@@ -441,23 +463,25 @@
       // Anchor pivot seated along lower-left vault carriage
       const anchorX = cx - vaultR * 1.18;
       const anchorY = cy + vaultR * 0.62;
-      const l1 = vaultR * 1.24;
-      const l2 = vaultR * 1.24;
+      const reachFactor = 1 + (this.scaleRatio - 1) * 0.35;
+      const l1 = vaultR * 1.24 * Math.max(0.95, reachFactor);
+      const l2 = vaultR * 1.24 * Math.max(0.95, reachFactor);
 
       const tx = this.tipX;
       const ty = this.tipY;
 
       const elbowA = this._solveElbow(anchorX, anchorY, tx, ty, l1, l2, -1);
 
-      // Parallelogram secondary offset pivot for classic pantograph linkage feel
-      const offsetX = anchorX - vaultR * 0.16;
-      const offsetY = anchorY - vaultR * 0.22;
+      // Parallelogram secondary offset pivot scaled by pantograph ratio
+      const offsetX = anchorX - vaultR * (0.16 * this.scaleRatio);
+      const offsetY = anchorY - vaultR * (0.22 * this.scaleRatio);
       const midPrimaryX = (anchorX + elbowA.x) * 0.52;
       const midPrimaryY = (anchorY + elbowA.y) * 0.52;
       const linkVecX = tx - elbowA.x;
       const linkVecY = ty - elbowA.y;
-      const auxNodeX = midPrimaryX + linkVecX * 0.42;
-      const auxNodeY = midPrimaryY + linkVecY * 0.42;
+      const auxBlend = Math.max(0.28, Math.min(0.58, 0.42 * this.scaleRatio));
+      const auxNodeX = midPrimaryX + linkVecX * auxBlend;
+      const auxNodeY = midPrimaryY + linkVecY * auxBlend;
 
       // Ground carriage rail
       ctx.save();
@@ -486,8 +510,9 @@
       this._drawJoint(ctx, auxNodeX, auxNodeY, 5.5, CONFIG.colors.cyan);
       this._drawJoint(ctx, elbowA.x, elbowA.y, 8, CONFIG.colors.brass);
 
-      // Cryo stylus tip
-      const glowR = 14 + this.pulseFlash * 18;
+      // Cryo stylus tip scaled subtly with pantograph ratio
+      const tipScale = 0.85 + this.scaleRatio * 0.2;
+      const glowR = (14 + this.pulseFlash * 18) * tipScale;
       ctx.save();
       const grad = ctx.createRadialGradient(tx, ty, 2, tx, ty, glowR);
       grad.addColorStop(0, this.pulseFlash > 0.1 ? this.flashColor : CONFIG.colors.cyan);
@@ -496,6 +521,23 @@
       ctx.beginPath();
       ctx.arc(tx, ty, glowR, 0, Math.PI * 2);
       ctx.fill();
+
+      if (this.manualReticle) {
+        const retR = 14 * tipScale;
+        ctx.strokeStyle = 'rgba(246, 196, 83, 0.72)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(tx, ty, retR, 0, Math.PI * 2);
+        ctx.moveTo(tx - retR - 4, ty);
+        ctx.lineTo(tx - retR + 3, ty);
+        ctx.moveTo(tx + retR - 3, ty);
+        ctx.lineTo(tx + retR + 4, ty);
+        ctx.moveTo(tx, ty - retR - 4);
+        ctx.lineTo(tx, ty - retR + 3);
+        ctx.moveTo(tx, ty + retR - 3);
+        ctx.lineTo(tx, ty + retR + 4);
+        ctx.stroke();
+      }
 
       ctx.fillStyle = '#071422';
       ctx.strokeStyle = this.pulseFlash > 0.1 ? this.flashColor : CONFIG.colors.gold;
@@ -632,6 +674,18 @@
       this.dialRotation = 0;
       this.beatPulse = 0;
 
+      // Input state (steering, pantograph scale ratio, simultaneous command guards)
+      this.keysHeld = new Set();
+      this.pantographScale = 1.0;
+      this.manualSteerActive = false;
+      this.manualSteerX = this.cx + this.vaultR * 0.88;
+      this.manualSteerY = this.cy;
+      this.manualIdleTimer = 0;
+      this.inputSource = 'AUTO'; // 'AUTO' | 'KEY' | 'MOUSE'
+      this.pulseCooldown = 0;
+      this.blockedHintText = '';
+      this.blockedHintTimer = 0;
+
       // Single animation loop & idempotent listener registry state
       this._lastFrameTs = null;
       this._rafId = null;
@@ -647,10 +701,12 @@
         this._watchDpr();
       };
       this._onVisibilityChange = () => {
+        this._clearHeldInputs();
         if (!document.hidden) {
           this._lastFrameTs = null;
         }
       };
+      this._onBlur = () => this._clearHeldInputs();
 
       // Seed pantograph position so the initial frame renders cleanly on the ring
       this.rig.snapTo(this.cx + this.vaultR * 0.88, this.cy);
@@ -793,20 +849,53 @@
 
       this._on(window, 'resize', this._onResize);
       this._on(window, 'orientationchange', this._onResize);
+      this._on(window, 'blur', this._onBlur);
       this._on(document, 'visibilitychange', this._onVisibilityChange);
       this._on(window, 'keydown', (e) => this._onKeyDown(e));
+      this._on(window, 'keyup', (e) => this._onKeyUp(e));
 
       if (typeof ResizeObserver === 'function' && this.shell && !this._resizeObserver) {
         this._resizeObserver = new ResizeObserver(() => this._resize());
         this._resizeObserver.observe(this.shell);
       }
 
+      // Mouse / touch steering inside the playfield
+      this._on(this.canvas, 'pointermove', (e) => {
+        if (this.state !== GAME_STATES.PLAYING) return;
+        if (e.pointerType === 'mouse' && e.buttons > 1) return;
+        const pt = this.clientToPlayfield(e.clientX, e.clientY);
+        this._applyManualPointerSteer(pt.x, pt.y);
+      });
+
+      // Primary mouse button / touch tap starts rhythm pulse
       this._on(this.canvas, 'pointerdown', (e) => {
         if (this.state !== GAME_STATES.PLAYING) return;
+        if (e.pointerType === 'mouse' && e.button !== 0) {
+          this._showBlockedHint('LEFT CLICK TO PULSE');
+          return;
+        }
         e.preventDefault();
         this.audio.unlock();
+        if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+          const pt = this.clientToPlayfield(e.clientX, e.clientY);
+          this._applyManualPointerSteer(pt.x, pt.y);
+        }
         this._attemptPulse();
       });
+
+      // Mouse wheel adjusts pantograph linkage scale continuously
+      this._on(
+        this.canvas,
+        'wheel',
+        (e) => {
+          if (this.state !== GAME_STATES.PLAYING) return;
+          e.preventDefault();
+          const dir = e.deltaY < 0 ? 1 : e.deltaY > 0 ? -1 : 0;
+          if (dir === 0) return;
+          this._setPantographScale(this.pantographScale + dir * CONFIG.input.scaleWheelStep, true);
+        },
+        { passive: false },
+      );
 
       this._on(this.ui.audioBtn, 'click', () => {
         this.audio.unlock();
@@ -996,6 +1085,11 @@
       }
 
       this.state = next;
+      if (next !== GAME_STATES.PLAYING) {
+        this._clearHeldInputs();
+        this.manualSteerActive = false;
+        this.rig.setManualReticle(false);
+      }
       const showOverlay = next !== GAME_STATES.PLAYING;
       this.ui.overlay.classList.toggle('inactive', !showOverlay);
 
@@ -1018,7 +1112,7 @@
       } else if (next === GAME_STATES.TUTORIAL) {
         this.ui.hintText.textContent = 'SPACE / ENTER TO START SEAL 01  •  ESC FOR MAIN MENU';
       } else if (next === GAME_STATES.PLAYING) {
-        this.ui.hintText.textContent = this._currentStage().hint;
+        this.ui.hintText.textContent = 'WASD/ARROWS/MOUSE STEER • 1-3 / Q-E / WHEEL SCALE • SPACE/CLICK PULSE';
         this.canvas.focus();
       } else if (next === GAME_STATES.PAUSED) {
         this.ui.hintText.textContent = 'P / ESC TO RESUME';
@@ -1069,10 +1163,20 @@
       this.misses = 0;
       this.feedbackTimer = 0;
       this.beatPulse = 0;
+      this.pulseCooldown = 0;
+      this.blockedHintTimer = 0;
+      this._clearHeldInputs();
+      this.manualSteerActive = false;
+      this.manualIdleTimer = 0;
+      this.inputSource = 'AUTO';
+      this.rig.setManualReticle(false);
+      this.rig.setScaleRatio(this.pantographScale);
 
       const firstTarget = this.sequence.find((s) => s.node !== null);
       if (firstTarget) {
         const pos = this._getNodePos(firstTarget.node, stage.nodeCount);
+        this.manualSteerX = pos.x;
+        this.manualSteerY = pos.y;
         this.rig.snapTo(pos.x, pos.y);
       }
 
@@ -1089,17 +1193,120 @@
       }
     }
 
+    _clearHeldInputs() {
+      this.keysHeld.clear();
+    }
+
+    _showBlockedHint(text) {
+      this.blockedHintText = text;
+      this.blockedHintTimer = 0.85;
+    }
+
+    _clampToWorkspace(x, y) {
+      const dx = x - this.cx;
+      const dy = y - this.cy;
+      const maxVaultDist = this.vaultR * 1.15;
+      let cx = x;
+      let cy = y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > maxVaultDist) {
+        cx = this.cx + (dx / dist) * maxVaultDist;
+        cy = this.cy + (dy / dist) * maxVaultDist;
+      }
+
+      // Clamp to reachable pantograph arm workspace from anchor pivot
+      const anchorX = this.cx - this.vaultR * 1.18;
+      const anchorY = this.cy + this.vaultR * 0.62;
+      const reachFactor = 1 + (this.pantographScale - 1) * 0.35;
+      const l = this.vaultR * 1.24 * Math.max(0.95, reachFactor);
+      const maxReach = l * 2 - 12;
+      const minReach = 40;
+      const ax = cx - anchorX;
+      const ay = cy - anchorY;
+      const ad = Math.hypot(ax, ay) || 1;
+      if (ad > maxReach) {
+        cx = anchorX + (ax / ad) * maxReach;
+        cy = anchorY + (ay / ad) * maxReach;
+      } else if (ad < minReach) {
+        cx = anchorX + (ax / ad) * minReach;
+        cy = anchorY + (ay / ad) * minReach;
+      }
+      return { x: cx, y: cy };
+    }
+
+    _applyManualPointerSteer(x, y) {
+      const clamped = this._clampToWorkspace(x, y);
+      this.manualSteerX = clamped.x;
+      this.manualSteerY = clamped.y;
+      this.manualSteerActive = true;
+      this.manualIdleTimer = 0;
+      this.inputSource = 'MOUSE';
+      this.rig.setManualReticle(true);
+      this.rig.setTarget(clamped.x, clamped.y);
+    }
+
+    _setPantographScale(next, showNotice = false) {
+      const clamped = Math.max(CONFIG.input.scaleMin, Math.min(CONFIG.input.scaleMax, Math.round(next * 100) / 100));
+      const changed = Math.abs(clamped - this.pantographScale) > 0.001;
+      this.pantographScale = clamped;
+      this.rig.setScaleRatio(clamped);
+
+      if (this.manualSteerActive) {
+        const reClamped = this._clampToWorkspace(this.manualSteerX, this.manualSteerY);
+        this.manualSteerX = reClamped.x;
+        this.manualSteerY = reClamped.y;
+        this.rig.setTarget(reClamped.x, reClamped.y);
+      }
+
+      if (showNotice) {
+        if (changed) {
+          this._showFeedback(`SCALE ${clamped.toFixed(2)}×`, CONFIG.colors.cyan);
+        } else {
+          this._showBlockedHint(clamped >= CONFIG.input.scaleMax ? 'SCALE AT MAX' : 'SCALE AT MIN');
+        }
+      }
+    }
+
+    _onKeyUp(e) {
+      this.keysHeld.delete(e.code);
+    }
+
     _onKeyDown(e) {
       const code = e.code;
 
-      if (code === 'KeyM') {
+      const isSteerKey =
+        code === 'ArrowLeft' ||
+        code === 'ArrowRight' ||
+        code === 'ArrowUp' ||
+        code === 'ArrowDown' ||
+        code === 'KeyW' ||
+        code === 'KeyA' ||
+        code === 'KeyS' ||
+        code === 'KeyD';
+      const isScaleHoldKey =
+        code === 'KeyQ' ||
+        code === 'KeyE' ||
+        code === 'BracketLeft' ||
+        code === 'BracketRight' ||
+        code === 'Minus' ||
+        code === 'Equal';
+
+      if (isSteerKey || isScaleHoldKey) {
+        if (this.state === GAME_STATES.PLAYING) {
+          e.preventDefault();
+          this.keysHeld.add(code);
+        }
+        return;
+      }
+
+      if (code === 'KeyM' && !e.repeat) {
         this.audio.unlock();
         this.audio.toggleMute();
         this._syncAudioLabel();
         return;
       }
 
-      if (code === 'Escape') {
+      if (code === 'Escape' && !e.repeat) {
         if (this.state === GAME_STATES.PLAYING || this.state === GAME_STATES.PAUSED) {
           e.preventDefault();
           this.togglePause();
@@ -1110,7 +1317,7 @@
         return;
       }
 
-      if (code === 'KeyP') {
+      if (code === 'KeyP' && !e.repeat) {
         if (this.state === GAME_STATES.PLAYING || this.state === GAME_STATES.PAUSED) {
           e.preventDefault();
           this.togglePause();
@@ -1118,7 +1325,7 @@
         return;
       }
 
-      if (code === 'KeyR') {
+      if (code === 'KeyR' && !e.repeat) {
         if (
           this.state === GAME_STATES.PLAYING ||
           this.state === GAME_STATES.PAUSED ||
@@ -1129,6 +1336,24 @@
           this.startStage(this.stageIndex, false);
         }
         return;
+      }
+
+      // Scale presets (1/2/3) and auto-assist reset (0) during active play
+      if (this.state === GAME_STATES.PLAYING && !e.repeat) {
+        if (code === 'Digit1' || code === 'Digit2' || code === 'Digit3') {
+          e.preventDefault();
+          const presetIdx = code === 'Digit1' ? 0 : code === 'Digit2' ? 1 : 2;
+          this._setPantographScale(CONFIG.input.scalePresets[presetIdx], true);
+          return;
+        }
+        if (code === 'Digit0') {
+          e.preventDefault();
+          this.manualSteerActive = false;
+          this.inputSource = 'AUTO';
+          this.rig.setManualReticle(false);
+          this._showFeedback('AUTO TRACK', CONFIG.colors.frost);
+          return;
+        }
       }
 
       const isActionKey =
@@ -1174,6 +1399,13 @@
     }
 
     _attemptPulse() {
+      // Anti-chord guard: reject duplicate simultaneous pulse commands (e.g., Space + Click)
+      if (this.pulseCooldown > 0) {
+        this._showBlockedHint('CHORD IGNORED');
+        return;
+      }
+      this.pulseCooldown = CONFIG.input.pulseCooldownSec;
+
       const stage = this._currentStage();
 
       // Locate closest unjudged target note
@@ -1307,6 +1539,8 @@
       this.elapsed += dt;
       this.particles.update(dt);
       this.feedbackTimer = Math.max(0, this.feedbackTimer - dt);
+      this.blockedHintTimer = Math.max(0, this.blockedHintTimer - dt);
+      this.pulseCooldown = Math.max(0, this.pulseCooldown - dt);
       this.beatPulse = Math.max(0, this.beatPulse - dt * 3.2);
 
       if (this.shakeTime > 0) {
@@ -1382,11 +1616,65 @@
         }
       }
 
-      // Aim pantograph smoothly toward next unjudged node
-      const upcoming = this.sequence.find((s) => !s.judged && s.node !== null);
-      if (upcoming) {
-        const pos = this._getNodePos(upcoming.node, stage.nodeCount);
-        this.rig.setTarget(pos.x, pos.y);
+      // Continuous keyboard steering & scale adjustment (cancels opposing simultaneous keys)
+      const left = this.keysHeld.has('ArrowLeft') || this.keysHeld.has('KeyA');
+      const right = this.keysHeld.has('ArrowRight') || this.keysHeld.has('KeyD');
+      const up = this.keysHeld.has('ArrowUp') || this.keysHeld.has('KeyW');
+      const down = this.keysHeld.has('ArrowDown') || this.keysHeld.has('KeyS');
+
+      const scaleDown =
+        this.keysHeld.has('KeyQ') || this.keysHeld.has('BracketLeft') || this.keysHeld.has('Minus');
+      const scaleUp =
+        this.keysHeld.has('KeyE') || this.keysHeld.has('BracketRight') || this.keysHeld.has('Equal');
+
+      if (scaleDown && scaleUp) {
+        this._showBlockedHint('OPPOSING SCALE CANCELLED');
+      } else if (scaleDown || scaleUp) {
+        const dir = scaleUp ? 1 : -1;
+        this._setPantographScale(this.pantographScale + dir * CONFIG.input.scaleSpeed * dt, false);
+      }
+
+      if ((left && right) || (up && down)) {
+        this._showBlockedHint('OPPOSING STEER CANCELLED');
+      }
+
+      let ax = (right ? 1 : 0) - (left ? 1 : 0);
+      let ay = (down ? 1 : 0) - (up ? 1 : 0);
+      if (ax !== 0 || ay !== 0) {
+        const len = Math.hypot(ax, ay);
+        ax /= len;
+        ay /= len;
+        if (!this.manualSteerActive) {
+          this.manualSteerX = this.rig.tipX;
+          this.manualSteerY = this.rig.tipY;
+        }
+        const nextPos = this._clampToWorkspace(
+          this.manualSteerX + ax * CONFIG.input.steerSpeed * dt,
+          this.manualSteerY + ay * CONFIG.input.steerSpeed * dt,
+        );
+        this.manualSteerX = nextPos.x;
+        this.manualSteerY = nextPos.y;
+        this.manualSteerActive = true;
+        this.manualIdleTimer = 0;
+        this.inputSource = 'KEY';
+        this.rig.setManualReticle(true);
+        this.rig.setTarget(nextPos.x, nextPos.y);
+      } else if (this.manualSteerActive) {
+        this.manualIdleTimer += dt;
+        if (this.manualIdleTimer >= CONFIG.input.manualReturnSec) {
+          this.manualSteerActive = false;
+          this.inputSource = 'AUTO';
+          this.rig.setManualReticle(false);
+        }
+      }
+
+      // Aim pantograph smoothly toward next unjudged node when not manually steering
+      if (!this.manualSteerActive) {
+        const upcoming = this.sequence.find((s) => !s.judged && s.node !== null);
+        if (upcoming) {
+          const pos = this._getNodePos(upcoming.node, stage.nodeCount);
+          this.rig.setTarget(pos.x, pos.y);
+        }
       }
 
       this.rig.update(dt);
@@ -1998,6 +2286,12 @@
         ctx.closePath();
         ctx.stroke();
 
+        ctx.fillStyle = 'rgba(156, 216, 245, 0.56)';
+        ctx.font = `600 7px ${this.monoFont}`;
+        ctx.fillText(`RATIO ${this.pantographScale.toFixed(2)}×`, x + 60, y + 36);
+        ctx.fillStyle = 'rgba(246, 196, 83, 0.55)';
+        ctx.fillText(`${this.inputSource}`, x + 60, y + 48);
+
         // Pressure source bars
         const bx = x + 12;
         const by = y + 84;
@@ -2479,6 +2773,45 @@
         this.playfield.width - padX,
         40,
       );
+
+      // Compact scale ratio gauge + control mode indicator (clear above side panels)
+      const gaugeX = padX + 128;
+      const gaugeY = 51;
+      const gaugeW = 84;
+      const gaugeH = 5;
+      const scaleFrac =
+        (this.pantographScale - CONFIG.input.scaleMin) /
+        (CONFIG.input.scaleMax - CONFIG.input.scaleMin);
+
+      ctx.textAlign = 'left';
+      ctx.font = `600 9px ${this.monoFont}`;
+      ctx.fillStyle = this.manualSteerActive ? CONFIG.colors.gold : CONFIG.colors.frost;
+      ctx.fillText(
+        `SCALE ${this.pantographScale.toFixed(2)}× • ${this.inputSource}`,
+        padX,
+        49,
+      );
+
+      ctx.fillStyle = 'rgba(156, 216, 245, 0.14)';
+      ctx.fillRect(gaugeX, gaugeY, gaugeW, gaugeH);
+      ctx.fillStyle = CONFIG.colors.cyan;
+      ctx.fillRect(gaugeX, gaugeY, gaugeW * Math.max(0, Math.min(1, scaleFrac)), gaugeH);
+      for (const preset of CONFIG.input.scalePresets) {
+        const pf = (preset - CONFIG.input.scaleMin) / (CONFIG.input.scaleMax - CONFIG.input.scaleMin);
+        const tx = gaugeX + gaugeW * pf;
+        ctx.fillStyle = 'rgba(246, 196, 83, 0.72)';
+        ctx.fillRect(tx - 0.5, gaugeY - 2, 1, gaugeH + 4);
+      }
+
+      // Live notice when an invalid simultaneous command is rejected
+      if (this.blockedHintTimer > 0) {
+        ctx.textAlign = 'center';
+        ctx.globalAlpha = Math.min(1, this.blockedHintTimer / 0.25);
+        ctx.font = `700 10px ${this.monoFont}`;
+        ctx.fillStyle = CONFIG.colors.gold;
+        ctx.fillText(this.blockedHintText, this.playfield.width * 0.5, 22);
+        ctx.globalAlpha = 1;
+      }
       ctx.restore();
     }
 
