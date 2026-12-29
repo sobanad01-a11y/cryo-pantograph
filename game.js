@@ -22,6 +22,14 @@
     missStabilityPenalty: 22,
     strayHitPenalty: 10,
     perfectStabilityBonus: 2,
+    fracture: {
+      warningSec: 1.8,      // clear amber telegraph before hazard activates
+      activeSec: 1.6,       // dangerous active window
+      cooldownSec: 3.4,     // calm safe recovery window
+      hitRadiusScale: 0.85, // forgiving collision radius
+      stabilityPenalty: 18, // penalty on entering an active fracture
+      hitCooldownSec: 0.75, // fair grace window preventing multi-frame drain
+    },
     input: {
       steerSpeed: 310,
       scaleMin: 0.75,
@@ -2692,6 +2700,7 @@
       this._syncMiniatureTracePath();
       this._updateTraceProgress();
       this._updateReboundSystem(dt);
+      this._updateFractureZones(dt);
 
       // Check stage completion only when the required blueprint path is fully traced
       const tp = this.tracePath;
@@ -2769,7 +2778,7 @@
         { x: 420, y: 564, r: 34, branches: 5, seed: 523 },
       ];
 
-      return specs.map((spec) => {
+      return specs.map((spec, idx) => {
         const rand = this._seededRand(spec.seed);
         const cracks = [];
         const shards = [];
@@ -2816,8 +2825,67 @@
           });
         }
 
-        return { x: spec.x, y: spec.y, r: spec.r, cracks, shards };
+        const cycleTotal = CONFIG.fracture.cooldownSec + CONFIG.fracture.warningSec + CONFIG.fracture.activeSec;
+        const initPhase = (idx * 1.35) % cycleTotal;
+        return {
+          x: spec.x,
+          y: spec.y,
+          r: spec.r,
+          cracks,
+          shards,
+          state: 'COOLDOWN',
+          cycleOffset: initPhase,
+          phaseFrac: 0,
+          hitCooldown: 0,
+        };
       });
+    }
+
+    _updateFractureZones(dt) {
+      const fcfg = CONFIG.fracture;
+      const fracturesInactive = Boolean(this.tutorialRoom && this.tutorialRoom.active);
+      if (fracturesInactive || this.state !== GAME_STATES.PLAYING) {
+        for (const z of this.fractureZones) {
+          z.state = 'COOLDOWN';
+          z.phaseFrac = 0;
+          z.hitCooldown = Math.max(0, z.hitCooldown - dt);
+        }
+        return;
+      }
+
+      const cycleTotal = fcfg.cooldownSec + fcfg.warningSec + fcfg.activeSec;
+      const tip = this.rig.outputPoint;
+
+      for (const z of this.fractureZones) {
+        z.hitCooldown = Math.max(0, z.hitCooldown - dt);
+        const t = (Math.max(0, this.songTime) + z.cycleOffset) % cycleTotal;
+
+        if (t < fcfg.cooldownSec) {
+          z.state = 'COOLDOWN';
+          z.phaseFrac = t / fcfg.cooldownSec;
+        } else if (t < fcfg.cooldownSec + fcfg.warningSec) {
+          z.state = 'WARNING';
+          z.phaseFrac = (t - fcfg.cooldownSec) / fcfg.warningSec;
+        } else {
+          z.state = 'ACTIVE';
+          z.phaseFrac = (t - fcfg.cooldownSec - fcfg.warningSec) / fcfg.activeSec;
+        }
+
+        // Collision / failure rule for entering an active brittle fracture zone
+        if (z.state === 'ACTIVE' && z.hitCooldown <= 0 && tip) {
+          const dist = Math.hypot(tip.x - z.x, tip.y - z.y);
+          if (dist <= z.r * fcfg.hitRadiusScale) {
+            z.hitCooldown = fcfg.hitCooldownSec;
+            this.combo = 0;
+            this.stability = Math.max(0, this.stability - fcfg.stabilityPenalty);
+            this.particles.spawnRing(z.x, z.y, CONFIG.colors.coral, 12, z.r + 18);
+            this._triggerShake(6, 0.16);
+            this._showFeedback('FRACTURE BREACH', CONFIG.colors.coral);
+            this.audio.playMiss();
+            this._checkLockout();
+          }
+        }
+      }
     }
 
     _buildWallBlueprintData() {
@@ -3059,15 +3127,58 @@
         ctx.save();
         ctx.translate(zone.x, zone.y);
 
+        const isWarn = !fracturesInactive && zone.state === 'WARNING';
+        const isActive = !fracturesInactive && zone.state === 'ACTIVE';
+
         // Translucent frosted surface patch
         const icePatch = ctx.createRadialGradient(0, 0, 2, 0, 0, zone.r);
-        icePatch.addColorStop(0, `rgba(176, 232, 255, ${0.12 + stressGlow})`);
-        icePatch.addColorStop(0.55, `rgba(94, 184, 230, ${0.06 + stressGlow * 0.4})`);
-        icePatch.addColorStop(1, 'rgba(94, 184, 230, 0)');
+        if (isActive) {
+          icePatch.addColorStop(0, 'rgba(255, 107, 107, 0.34)');
+          icePatch.addColorStop(0.6, 'rgba(255, 92, 92, 0.16)');
+          icePatch.addColorStop(1, 'rgba(255, 92, 92, 0)');
+        } else if (isWarn) {
+          const pulse = 0.5 + 0.5 * Math.sin(this.elapsed * 14);
+          icePatch.addColorStop(0, `rgba(246, 196, 83, ${0.18 + pulse * 0.12})`);
+          icePatch.addColorStop(0.6, 'rgba(246, 196, 83, 0.08)');
+          icePatch.addColorStop(1, 'rgba(246, 196, 83, 0)');
+        } else {
+          icePatch.addColorStop(0, `rgba(176, 232, 255, ${0.12 + stressGlow})`);
+          icePatch.addColorStop(0.55, `rgba(94, 184, 230, ${0.06 + stressGlow * 0.4})`);
+          icePatch.addColorStop(1, 'rgba(94, 184, 230, 0)');
+        }
         ctx.fillStyle = icePatch;
         ctx.beginPath();
         ctx.arc(0, 0, zone.r, 0, Math.PI * 2);
         ctx.fill();
+
+        // Clear telegraph ring before fracture becomes dangerous
+        if (isWarn) {
+          ctx.strokeStyle = CONFIG.colors.gold;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.arc(0, 0, zone.r * CONFIG.fracture.hitRadiusScale, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.strokeStyle = CONFIG.colors.coral;
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.arc(
+            0,
+            0,
+            zone.r * CONFIG.fracture.hitRadiusScale + 3,
+            -Math.PI / 2,
+            -Math.PI / 2 + Math.PI * 2 * zone.phaseFrac,
+          );
+          ctx.stroke();
+        } else if (isActive) {
+          ctx.strokeStyle = CONFIG.colors.coral;
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.arc(0, 0, zone.r * CONFIG.fracture.hitRadiusScale, 0, Math.PI * 2);
+          ctx.stroke();
+        }
 
         // Dark fracture shadow lines (batched)
         ctx.lineCap = 'round';
