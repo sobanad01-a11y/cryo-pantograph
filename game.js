@@ -4402,6 +4402,7 @@
             makeLaneBumper('LA_TOP', 166, 178, 232, 134, cx - 128, cy),
             makeLaneBumper('LA_BOT', 166, 446, 232, 490, cx - 128, cy),
           ],
+          reboundSequence: ['LA_TOP', 'LA_BOT'],
           waypointAngles: [-Math.PI * 0.65, -Math.PI * 0.25, Math.PI * 0.35],
         },
         {
@@ -4423,6 +4424,7 @@
             makeLaneBumper('LB_TOP', 608, 134, 674, 178, cx + 128, cy),
             makeLaneBumper('LB_BOT', 608, 490, 674, 446, cx + 128, cy),
           ],
+          reboundSequence: ['LB_BOT', 'LB_TOP'],
           waypointAngles: [-Math.PI * 0.35, -Math.PI * 0.75, Math.PI * 0.65],
         },
       ];
@@ -4442,6 +4444,24 @@
         }));
         rig.snapTo(wps[0].x, wps[0].y);
 
+        // Build distinct indirect-rebound route legs guaranteed reachable on each lane's bumpers
+        const reboundLegs = (cfg.reboundSequence || []).map((bumperId, idx) => {
+          const b = cfg.bumpers.find((seg) => seg.id === bumperId) || cfg.bumpers[0];
+          const from = wps[idx % wps.length];
+          const to = wps[(idx + 1) % wps.length];
+          const bounce = { x: (b.x1 + b.x2) * 0.5, y: (b.y1 + b.y2) * 0.5 };
+          return {
+            index: idx,
+            bumperId: b.id,
+            label: `${cfg.side === 'LEFT' ? 'A' : 'B'}${idx + 1}`,
+            from: { x: from.x, y: from.y },
+            bounce,
+            to: { x: to.x, y: to.y },
+            normal: { x: b.nx, y: b.ny },
+            requiresRebound: true,
+          };
+        });
+
         return {
           id: cfg.id,
           label: cfg.label,
@@ -4452,6 +4472,8 @@
           color: cfg.color,
           rig,
           bumpers: cfg.bumpers,
+          reboundSequence: cfg.reboundSequence,
+          reboundLegs,
           trace: {
             waypoints: wps,
             completed: 0,
@@ -4557,18 +4579,28 @@
         }
         ctx.stroke();
 
-        // Lane-specific trace path
-        const wps = lane.trace.waypoints;
-        if (wps.length >= 2) {
-          ctx.strokeStyle = lane.color;
-          ctx.globalAlpha = 0.42;
-          ctx.lineWidth = 2;
-          ctx.setLineDash([4, 4]);
-          ctx.beginPath();
-          ctx.moveTo(wps[0].x, wps[0].y);
-          for (let i = 1; i < wps.length; i += 1) ctx.lineTo(wps[i].x, wps[i].y);
-          ctx.stroke();
-          ctx.setLineDash([]);
+        // Lane-specific indirect-rebound routes via angled bumpers (no direct shortcuts)
+        if (lane.reboundLegs && lane.reboundLegs.length > 0) {
+          for (const leg of lane.reboundLegs) {
+            ctx.strokeStyle = lane.color;
+            ctx.globalAlpha = 0.42;
+            ctx.lineWidth = 1.8;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(leg.from.x, leg.from.y);
+            ctx.lineTo(leg.bounce.x, leg.bounce.y);
+            ctx.lineTo(leg.to.x, leg.to.y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            ctx.globalAlpha = 0.9;
+            ctx.fillStyle = lane.color;
+            ctx.beginPath();
+            ctx.arc(leg.bounce.x, leg.bounce.y, 4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.font = `700 8px ${this.monoFont}`;
+            ctx.fillText(leg.label, leg.bounce.x + leg.normal.x * 12, leg.bounce.y + leg.normal.y * 12);
+          }
           ctx.globalAlpha = 1;
         }
 
