@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Cryo Pantograph — Cryogenic Vault Rhythm Puzzle</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="shell" aria-label="Cryo Pantograph game shell">
+    <canvas id="gameCanvas" tabindex="0" aria-label="Cryogenic vault rhythm puzzle canvas"></canvas>
+
+    <!-- Minimal top-corner utility controls -->
+    <header class="top-controls" aria-label="Game controls">
+      <div class="vault-badge">
+        <span class="vault-dot" aria-hidden="true"></span>
+        <span class="vault-label">CRYO PANTOGRAPH</span>
+      </div>
+      <div class="control-group">
+        <button id="audioBtn" class="icon-btn" type="button" aria-label="Toggle audio" title="Toggle Audio (M)">
+          <span id="audioLabel">SFX ON</span>
+        </button>
+        <button id="pauseBtn" class="icon-btn hidden" type="button" aria-label="Pause game" title="Pause (P / Esc)">
+          <span>PAUSE</span>
+        </button>
+        <button id="restartBtn" class="icon-btn hidden" type="button" aria-label="Restart stage" title="Restart Stage (R)">
+          <span>RETRY</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Screen state overlay (Title / Paused / Stage Clear / Lockout / All Clear) -->
+    <section id="overlay" class="overlay" aria-live="polite">
+      <div id="titlePanel" class="panel">
+        <p class="eyebrow">SECTOR 04 // SEAL CALIBRATION</p>
+        <h1 class="title">CRYO<br>PANTOGRAPH</h1>
+        <p class="subtitle">
+          Sync the articulated cryo-stylus with the vault&rsquo;s harmonic pulses.
+          Strike on lit beat rings and hold silence across thermal rests.
+        </p>
+        <div class="key-strip" aria-label="Controls legend">
+          <span class="key-chip"><kbd>SPACE</kbd> / <kbd>TAP</kbd> Pulse</span>
+          <span class="key-chip"><kbd>P</kbd> Pause</span>
+          <span class="key-chip"><kbd>R</kbd> Retry</span>
+          <span class="key-chip"><kbd>M</kbd> Mute</span>
+        </div>
+        <button id="startBtn" class="primary-btn" type="button">
+          ENGAGE SEAL
+        </button>
+        <p id="bestScoreText" class="meta-line">BEST SCORE 000000</p>
+      </div>
+
+      <div id="pausePanel" class="panel hidden">
+        <p class="eyebrow">CHAMBER SUSPENDED</p>
+        <h2 class="panel-title">PAUSED</h2>
+        <p class="subtitle">Thermal drift arrested. Resume when ready to rejoin the pulse cycle.</p>
+        <div class="panel-actions">
+          <button id="resumeBtn" class="primary-btn" type="button">RESUME</button>
+          <button id="pauseRestartBtn" class="secondary-btn" type="button">RESTART SEAL</button>
+          <button id="pauseTitleBtn" class="ghost-btn" type="button">MAIN SHELL</button>
+        </div>
+      </div>
+
+      <div id="clearPanel" class="panel hidden">
+        <p id="clearEyebrow" class="eyebrow">HARMONIC LOCK ACHIEVED</p>
+        <h2 id="clearTitle" class="panel-title">SEAL UNLOCKED</h2>
+        <div class="stat-grid">
+          <div class="stat-box">
+            <span class="stat-label">SCORE</span>
+            <span id="clearScore" class="stat-value">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">ACCURACY</span>
+            <span id="clearAccuracy" class="stat-value">100%</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">MAX COMBO</span>
+            <span id="clearCombo" class="stat-value">0</span>
+          </div>
+        </div>
+        <div class="panel-actions">
+          <button id="nextStageBtn" class="primary-btn" type="button">NEXT SEAL</button>
+          <button id="replayStageBtn" class="secondary-btn" type="button">REPLAY</button>
+        </div>
+      </div>
+
+      <div id="failPanel" class="panel hidden">
+        <p class="eyebrow danger">STABILITY DEPLETED</p>
+        <h2 class="panel-title">THERMAL LOCKOUT</h2>
+        <p class="subtitle">Phase drift breached cryo tolerance. Re-index the pantograph and recalibrate.</p>
+        <div class="stat-grid">
+          <div class="stat-box">
+            <span class="stat-label">SCORE</span>
+            <span id="failScore" class="stat-value">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">LOCKS HIT</span>
+            <span id="failHits" class="stat-value">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">MAX COMBO</span>
+            <span id="failCombo" class="stat-value">0</span>
+          </div>
+        </div>
+        <div class="panel-actions">
+          <button id="retryFailBtn" class="primary-btn" type="button">RECALIBRATE</button>
+          <button id="failTitleBtn" class="secondary-btn" type="button">MAIN SHELL</button>
+        </div>
+      </div>
+    </section>
+
+    <footer class="bottom-hint" aria-hidden="true">
+      <span id="hintText">SPACE / CLICK TO STAMP LOCK</span>
+    </footer>
+  </main>
+
+  <script src="game.js" defer></script>
+</body>
+</html>
